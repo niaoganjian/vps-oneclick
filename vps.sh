@@ -179,6 +179,7 @@ do_init() {
   # 只即时应用本轮写的配置（不用 sysctl --system，免得重载上次残留的禁用 IPv6 配置把 IPv6 SSH 断掉）
   if [ -f "$V6CONF" ] && [ "${V6_DONE:-0}" != 1 ]; then
     log "注意：$V6CONF 是之前留下的，本轮未应用，但下次开机会生效；不想禁用请删掉它"
+    V6_LEFTOVER=1
   fi
   apt-get autoremove -y
   log "完成。重启后执行 bash vps.sh check 核对"
@@ -228,9 +229,11 @@ menu_init() {
   if yn "禁用 IPv6（确认本机有公网 IPv4 再选 y）" n; then NOV6=1; fi
   do_init
   # 此时改动已做完：这里读不到输入不能再说"未做任何改动"
-  local r
-  read -rp "现在重启？(y/n) [y]: " r </dev/tty || { echo; echo "初始化改动已保留，尚未重启；请手动 reboot"; exit 1; }
-  if [[ ${r:-y} =~ ^[Yy] ]]; then reboot; fi
+  # 有遗留的禁用 IPv6 配置时，重启会让它生效（仅 IPv6 公网入口的机器会失联）→ 默认不重启
+  local r d=y
+  [ "${V6_LEFTOVER:-0}" = 1 ] && { d=n; echo "⚠ 有遗留的禁用 IPv6 配置，重启后 IPv6 会被禁用；确认无影响再重启，否则先删掉 $V6CONF"; }
+  read -rp "现在重启？(y/n) [$d]: " r </dev/tty || { echo; echo "初始化改动已保留，尚未重启；请手动 reboot"; exit 1; }
+  if [[ ${r:-$d} =~ ^[Yy] ]]; then reboot; fi
   echo "未重启；新内核等改动要重启后才生效"
 }
 
