@@ -167,6 +167,12 @@ UPG=1 TOOLS=1 KERNEL=1 BBR=1 NOV6=0
 do_init() {
   export DEBIAN_FRONTEND=noninteractive
   local o=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+  # 遗留的禁用配置 + 本轮不禁用 + 当前 IPv6 开着：apt 升级 systemd 等包时会重载 sysctl.d，提前把 IPv6 关掉 → 先停
+  if [ -f "$V6CONF" ] && [ $NOV6 != 1 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = 0 ]; then
+    echo "⚠ 发现遗留的 $V6CONF，但当前 IPv6 是开着的、本轮也没选禁用。"
+    echo "  软件包升级可能重载它把 IPv6 关掉。不想禁用请先 rm $V6CONF；想禁用请在菜单选 y 或用 --disable-ipv6。已中止，未做改动。"
+    exit 1
+  fi
   apt-get update
   if [ $UPG = 1 ]; then log "更新系统"; apt-get "${o[@]}" full-upgrade -y; fi
   if [ $TOOLS = 1 ]; then
