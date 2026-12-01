@@ -35,45 +35,13 @@ do_reinstall() {
     case ${a[i]} in
       # 文件形式转成绝对路径：后面会 cd /root，相对路径会让上游读到另一份同名文件
       --ssh-key) check_pubkey "${a[i+1]:-}"; [ -f "${a[i+1]}" ] && a[i+1]=$(realpath "${a[i+1]}"); ((++i)) ;;
-      --frpc-config)
-        [ $((i + 1)) -lt ${#a[@]} ] || { echo "${a[i]} 缺少值，已取消"; exit 1; }
-        # frpc 配置是重装后唯一的入口时，坏配置 = 失联：写启动项之前先拿到并校验实际要交付的那份文件
-        # URL：上游下载不检查 HTTP 错误（404 页面也会被当成配置），这里用 curl -f 先下载到本地
-        # 本地文件：转绝对路径（后面 cd /root，相对路径会读到 /root 下同名旧配置）
-        case ${a[i+1]} in
-          http://* | https://*)
-            local fc; fc=$(mktemp /root/frpc-XXXXXX.conf); chmod 600 "$fc"
-            curl -fLsS --max-time 30 -o "$fc" "${a[i+1]}" || { rm -f "$fc"; echo "下载 frpc 配置失败（${a[i+1]}），已取消"; exit 1; }
-            a[i+1]=$fc ;;
-          *) [ -r "${a[i+1]}" ] || { echo "frpc 配置文件 ${a[i+1]} 不存在或不可读，已取消"; exit 1; }
-             a[i+1]=$(realpath "${a[i+1]}") ;;
-        esac
-        # 基本校验（旧系统上一般没有 frpc 可做 frpc verify）：非空且写了服务端地址
-        grep -qiE '^[[:space:]]*server_?addr[[:space:]]*=' "${a[i+1]}" ||
-          { echo "frpc 配置 ${a[i+1]} 里没有 serverAddr / server_addr，像是无效配置，已取消"
-            [[ ${a[i+1]} == /root/frpc-*.conf ]] && rm -f "${a[i+1]}"; exit 1; }
-        ((++i)) ;;
       --password | --username | --ssh-port | --web-port | --hold)
         [ $((i + 1)) -lt ${#a[@]} ] || { echo "${a[i]} 缺少值，已取消"; exit 1; }
         ((++i)) ;;   # 跳过它的值（值以 - 开头也不误判）
       --no-cloud-kernel) ;;
-      *) echo "不支持的参数：${a[i]}（只接受完整写法：--password --ssh-key --ssh-port --username --web-port --hold --frpc-config --no-cloud-kernel），已取消"; exit 1 ;;
+      *) echo "不支持的参数：${a[i]}（只接受完整写法：--password --ssh-key --ssh-port --username --web-port --hold --no-cloud-kernel），已取消"; exit 1 ;;
     esac
   done
-  # frpc 是重装后唯一入口时：上游只把这一份文件带进新系统，includes 引入的子文件会丢；
-  # 且配置里必须真有一条转发指向新系统的 SSH 端口，否则 frpc 连上了也进不来
-  local fi_=-1 sp=22
-  for ((i = 0; i < ${#a[@]}; i++)); do
-    case ${a[i]} in --frpc-config) fi_=$((i + 1)) ;; --ssh-port) sp=${a[i+1]} ;; esac
-  done
-  if [ $fi_ -ge 0 ]; then
-    if grep -qiE '^[[:space:]]*(includes|includeConfigFiles)[[:space:]]*=' "${a[fi_]}"; then
-      echo "frpc 配置使用了 includes 引入子文件，重装只会带上主文件、子文件会丢，已取消；请合并成单个文件"; exit 1
-    fi
-    if ! grep -qiE "^[[:space:]]*local_?port[[:space:]]*=[[:space:]]*\"?$sp\"?[[:space:]]*\$" "${a[fi_]}"; then
-      echo "frpc 配置里没有指向新系统 SSH 端口 $sp 的转发（localPort = $sp），重装后会进不来，已取消"; exit 1
-    fi
-  fi
   # 已有 UEFI 一次性启动目标（BootNext，如救援盘）时，上游 reset 会把它一并清掉 → 不碰，直接退出
   if ls /sys/firmware/efi/efivars/BootNext-* >/dev/null 2>&1; then
     echo "检测到已设置 UEFI BootNext（下次启动目标），为免误清，已取消；请先确认/清除它再重装"; exit 1
@@ -321,13 +289,19 @@ f2b_disable_sshd() {
   if command -v fail2ban-client >/dev/null; then
     printf '[sshd]\n# vps.sh：SSH 经本机代理/容器转入，本机按来源封禁会封掉整个入口，故关闭\nenabled = false\n' > $F2B_CONF
     if systemctl is-active -q fail2ban; then systemctl restart fail2ban 2>/dev/null || true; sleep 3; fi
-    echo "  已关闭本机 sshd 封禁（jail.d/vps-oneclick.local 写入 enabled = false）"
   fi
-  # 离线解析合并后的最终配置（服务停着也能查）：后加载的 jail.d/zz-*.local 等可能把 enabled 又改回 true
-  if command -v fail2ban-client >/dev/null && fail2ban-client -d 2>/dev/null | grep -qF "['add', 'sshd'"; then
-    echo "⚠ 合并后的配置里 sshd jail 仍被启用（被更后加载的 /etc/fail2ban/jail.d/*.local 或 jail.local 覆盖），入口仍有被整体封死的风险，请手动处理"
+  # 核实：离线解析合并后的最终配置（服务停着也能查；后加载的 jail.d/zz-*.local 等可能把 enabled 又改回 true），
+  # 再看运行中的 jail 确实停了；任一不符或解析失败都算失败（F2B_FAIL=1 → 不报成功、菜单不默认重启）
+  local d
+  if ! command -v fail2ban-client >/dev/null; then return 0; fi
+  if ! d=$(fail2ban-client -d 2>/dev/null); then
+    echo "⚠ 无法解析 fail2ban 合并后的配置，确认不了 sshd 封禁已关闭，请手动处理"; F2B_FAIL=1
+  elif grep -qF "['add', 'sshd'" <<<"$d"; then
+    echo "⚠ 合并后的配置里 sshd jail 仍被启用（被更后加载的 /etc/fail2ban/jail.d/*.local 或 jail.local 覆盖），入口仍有被整体封死的风险，请手动处理"; F2B_FAIL=1
   elif fail2ban-client status sshd >/dev/null 2>&1; then
-    echo "⚠ sshd 封禁仍在运行，入口仍有被整体封死的风险，请手动处理"
+    echo "⚠ sshd 封禁仍在运行，入口仍有被整体封死的风险，请手动处理"; F2B_FAIL=1
+  else
+    echo "  已关闭本机 sshd 封禁（jail.d/vps-oneclick.local 写入 enabled = false，已核实生效）"
   fi
 }
 
@@ -440,19 +414,27 @@ f2b_e2e() {
   command -v ssh >/dev/null && command -v ssh-keygen >/dev/null || { echo "（本机没有 ssh 客户端，真实失败计数未验证）"; return 2; }
   src=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
   [ -n "$src" ] || { echo "（取不到本机 IPv4 地址，真实失败计数未验证）"; return 2; }
-  b=$(fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Total failed/{print $2}')
+  # 只数本次探测来源（本机地址）的 "[sshd] Found 地址" 记录：总失败数会被同时间段别人的爆破带涨，证明不了这次探测被识别
+  b=$(f2b_found "$src")
   # 本机地址默认被 ignoreself 忽略：测试期间临时关闭，测完无论结果都恢复，并对本机地址解封以防万一
   fail2ban-client set sshd ignoreself false >/dev/null 2>&1 || true
   k=$(mktemp -u /tmp/f2b-e2e-XXXXXX); ssh-keygen -q -t ed25519 -N "" -f "$k" >/dev/null 2>&1
   ssh -p "$p" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o ConnectTimeout=5 -i "$k" "root@$src" true >/dev/null 2>&1 || true
   rm -f "$k" "$k.pub"
   for i in 1 2 3 4 5 6 7 8; do
-    sleep 1; a=$(fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Total failed/{print $2}')
+    sleep 1; a=$(f2b_found "$src")
     [ "${a:-0}" -gt "${b:-0}" ] && { r=0; break; }
   done
   fail2ban-client set sshd ignoreself true >/dev/null 2>&1 || true
   fail2ban-client set sshd unbanip "$src" >/dev/null 2>&1 || true
   return $r
+}
+
+# fail2ban 日志里 sshd jail 识别到某地址失败的次数（日志写文件时读文件，否则读服务的 journal）
+f2b_found() {
+  local t; t=$(fail2ban-client get logtarget 2>/dev/null | sed -n 's/^`- //p')
+  if [ -f "$t" ]; then grep -cF "[sshd] Found $1 " "$t" || true
+  else journalctl -q -u fail2ban -o cat 2>/dev/null | grep -cF "[sshd] Found $1 " || true; fi
 }
 
 # f2b_selftest 测试地址 集合名 端口列表：0 通过 / 1 测试地址没进集合（规则写不进去）/ 2 input 链规则没覆盖端口
@@ -641,7 +623,8 @@ menu() {
     1) menu_reinstall ;;
     2) menu_init ;;
     3) do_check ;;
-    4) F2B=1; ask_admin_ip; if [ "$F2B" = 1 ]; then run_alone setup_fail2ban; fi ;;
+    4) F2B=1; ask_admin_ip; if [ "$F2B" = 1 ]; then run_alone setup_fail2ban; fi
+       [ "${F2B_FAIL:-0}" = 0 ] || exit 1 ;;
     5) run_alone setup_clock ;;
     *) exit 0 ;;
   esac
