@@ -60,6 +60,20 @@ do_reinstall() {
       *) echo "不支持的参数：${a[i]}（只接受完整写法：--password --ssh-key --ssh-port --username --web-port --hold --frpc-config --no-cloud-kernel），已取消"; exit 1 ;;
     esac
   done
+  # frpc 是重装后唯一入口时：上游只把这一份文件带进新系统，includes 引入的子文件会丢；
+  # 且配置里必须真有一条转发指向新系统的 SSH 端口，否则 frpc 连上了也进不来
+  local fi_=-1 sp=22
+  for ((i = 0; i < ${#a[@]}; i++)); do
+    case ${a[i]} in --frpc-config) fi_=$((i + 1)) ;; --ssh-port) sp=${a[i+1]} ;; esac
+  done
+  if [ $fi_ -ge 0 ]; then
+    if grep -qiE '^[[:space:]]*(includes|includeConfigFiles)[[:space:]]*=' "${a[fi_]}"; then
+      echo "frpc 配置使用了 includes 引入子文件，重装只会带上主文件、子文件会丢，已取消；请合并成单个文件"; exit 1
+    fi
+    if ! grep -qiE "^[[:space:]]*local_?port[[:space:]]*=[[:space:]]*\"?$sp\"?[[:space:]]*\$" "${a[fi_]}"; then
+      echo "frpc 配置里没有指向新系统 SSH 端口 $sp 的转发（localPort = $sp），重装后会进不来，已取消"; exit 1
+    fi
+  fi
   # 已有 UEFI 一次性启动目标（BootNext，如救援盘）时，上游 reset 会把它一并清掉 → 不碰，直接退出
   if ls /sys/firmware/efi/efivars/BootNext-* >/dev/null 2>&1; then
     echo "检测到已设置 UEFI BootNext（下次启动目标），为免误清，已取消；请先确认/清除它再重装"; exit 1
@@ -299,6 +313,24 @@ ssh_admin_ips() {
 }
 
 F2B_CONF=/etc/fail2ban/jail.d/vps-oneclick.local
+# 关闭本机 sshd 封禁（SSH 入口经代理/容器转入时用）
+f2b_disable_sshd() {
+  # 已在跑的 sshd jail（本脚本之前启用的，或 Debian 默认 defaults-debian.conf 启用的）照样会把代理地址（=整个入口）封死：
+  # 明确写 enabled = false 关掉它（只关 sshd，不动其他 jail），并核实确实停了
+  # 不看服务当时是否在跑：停着时不写，下次启动又会按旧配置启用 sshd jail
+  if command -v fail2ban-client >/dev/null; then
+    printf '[sshd]\n# vps.sh：SSH 经本机代理/容器转入，本机按来源封禁会封掉整个入口，故关闭\nenabled = false\n' > $F2B_CONF
+    if systemctl is-active -q fail2ban; then systemctl restart fail2ban 2>/dev/null || true; sleep 3; fi
+    echo "  已关闭本机 sshd 封禁（jail.d/vps-oneclick.local 写入 enabled = false）"
+  fi
+  # 离线解析合并后的最终配置（服务停着也能查）：后加载的 jail.d/zz-*.local 等可能把 enabled 又改回 true
+  if command -v fail2ban-client >/dev/null && fail2ban-client -d 2>/dev/null | grep -qF "['add', 'sshd'"; then
+    echo "⚠ 合并后的配置里 sshd jail 仍被启用（被更后加载的 /etc/fail2ban/jail.d/*.local 或 jail.local 覆盖），入口仍有被整体封死的风险，请手动处理"
+  elif fail2ban-client status sshd >/dev/null 2>&1; then
+    echo "⚠ sshd 封禁仍在运行，入口仍有被整体封死的风险，请手动处理"
+  fi
+}
+
 # SSH 防爆破：fail2ban，10 分钟失败 5 次封 1 小时；Debian 13 精简版没有 auth.log，走 systemd 日志；用 nftables 封
 setup_fail2ban() {
   local ports admin
@@ -311,20 +343,7 @@ setup_fail2ban() {
   if ssh_via_local_proxy; then
     echo "⚠ 当前 SSH 经本机代理或容器转入，sshd 只能看到代理地址，启用封禁会把整个入口连同你自己一起封掉；"
     echo "  已跳过 SSH 防爆破，请在能看到真实客户端 IP 的公网入口（代理那一层）做限速/封禁"
-    # 已在跑的 sshd jail（本脚本之前启用的，或 Debian 默认 defaults-debian.conf 启用的）照样会把代理地址（=整个入口）封死：
-    # 明确写 enabled = false 关掉它（只关 sshd，不动其他 jail），并核实确实停了
-    # 不看服务当时是否在跑：停着时不写，下次启动又会按旧配置启用 sshd jail
-    if command -v fail2ban-client >/dev/null; then
-      printf '[sshd]\n# vps.sh：SSH 经本机代理/容器转入，本机按来源封禁会封掉整个入口，故关闭\nenabled = false\n' > $F2B_CONF
-      if systemctl is-active -q fail2ban; then systemctl restart fail2ban 2>/dev/null || true; sleep 3; fi
-      echo "  已关闭本机 sshd 封禁（jail.d/vps-oneclick.local 写入 enabled = false）"
-    fi
-    # 离线解析合并后的最终配置（服务停着也能查）：后加载的 jail.d/zz-*.local 等可能把 enabled 又改回 true
-    if command -v fail2ban-client >/dev/null && fail2ban-client -d 2>/dev/null | grep -qF "['add', 'sshd'"; then
-      echo "⚠ 合并后的配置里 sshd jail 仍被启用（被更后加载的 /etc/fail2ban/jail.d/*.local 或 jail.local 覆盖），入口仍有被整体封死的风险，请手动处理"
-    elif fail2ban-client status sshd >/dev/null 2>&1; then
-      echo "⚠ sshd 封禁仍在运行，入口仍有被整体封死的风险，请手动处理"
-    fi
+    f2b_disable_sshd
     F2B_FAIL=1; return 0
   fi
   # 经另一台机器上的代理（HAProxy 等）转发时，sshd 看到的是代理机地址，脚本无从自动识别：
@@ -385,17 +404,12 @@ EOF
     F2B_FAIL=1; return 0
   fi
   [ "${total:-0}" -gt 0 ] || echo "（日志里还没有 SSH 登录失败记录，日志匹配暂无法用真实数据验证）"
-  # 再用 fail2ban 自己的过滤器（会读入 filter.d/sshd.local 等覆盖）重放整份日志：
-  # 日志读得到、过滤规则却丢掉（旧 sshd.local 只认 sshd 前缀）时，真实爆破同样不会计数
-  local all matched
-  all=$(journalctl -q -o cat _COMM=sshd + _COMM=sshd-session 2>/dev/null | grep -cE "$fp" || true)
-  if [ "${all:-0}" -gt 0 ]; then
-    matched=$(timeout 60 fail2ban-regex "systemd-journal[journalflags=1]" "sshd[mode=aggressive]" 2>/dev/null |
-      awk '/^Lines:/{for(i=1;i<=NF;i++) if($i ~ /^matched/) print $(i-1)}' || true)
-    if [ -z "$matched" ] || [ "$matched" -lt "$all" ]; then
-      echo "⚠ sshd 过滤规则只识别出日志中 ${all} 条 SSH 登录失败里的 ${matched:-?} 条（可能被 /etc/fail2ban/filter.d/sshd.local 等旧规则覆盖），真实爆破会漏计"
-      F2B_FAIL=1; return 0
-    fi
+  # 端到端：本机用随机密钥连自己的公网地址故意失败 1 次，看「正在运行的」sshd jail 失败计数是否 +1
+  # ——验证的是合并后实际生效的全部规则（jail.local 改 failregex、filter.d/sshd.local 等覆盖都包含在内）
+  f2b_e2e "$ports" && rc=0 || rc=$?
+  if [ $rc = 1 ]; then
+    echo "⚠ 真实登录失败没有被正在运行的 sshd jail 计数（日志匹配或过滤规则被覆盖），真实爆破不会被封；请检查 /etc/fail2ban/ 下的覆盖配置"
+    F2B_FAIL=1; return 0
   fi
   # set -e 下函数返回非零会直接退出脚本，必须用 && || 接住返回码
   f2b_selftest 192.0.2.123 addr-set-sshd "$ports" && rc=0 || rc=$?
@@ -418,6 +432,27 @@ sshd_listens_ipv6() {
     ss -Htln "sport = :$p" 2>/dev/null | awk '{a=$4; sub(/:[0-9]+$/,"",a); if ((a ~ /^\[/ && a != "[::1]") || a=="*") f=1} END{exit !f}' && return 0
   done
   return 1
+}
+
+# f2b_e2e 端口列表：0 计数正常 / 1 失败没被计数 / 2 无法验证（缺 ssh 客户端、取不到本机地址）
+f2b_e2e() {
+  local p=${1%%,*} src b a k i r=1
+  command -v ssh >/dev/null && command -v ssh-keygen >/dev/null || { echo "（本机没有 ssh 客户端，真实失败计数未验证）"; return 2; }
+  src=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+  [ -n "$src" ] || { echo "（取不到本机 IPv4 地址，真实失败计数未验证）"; return 2; }
+  b=$(fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Total failed/{print $2}')
+  # 本机地址默认被 ignoreself 忽略：测试期间临时关闭，测完无论结果都恢复，并对本机地址解封以防万一
+  fail2ban-client set sshd ignoreself false >/dev/null 2>&1 || true
+  k=$(mktemp -u /tmp/f2b-e2e-XXXXXX); ssh-keygen -q -t ed25519 -N "" -f "$k" >/dev/null 2>&1
+  ssh -p "$p" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o ConnectTimeout=5 -i "$k" "root@$src" true >/dev/null 2>&1 || true
+  rm -f "$k" "$k.pub"
+  for i in 1 2 3 4 5 6 7 8; do
+    sleep 1; a=$(fail2ban-client status sshd 2>/dev/null | awk -F'\t' '/Total failed/{print $2}')
+    [ "${a:-0}" -gt "${b:-0}" ] && { r=0; break; }
+  done
+  fail2ban-client set sshd ignoreself true >/dev/null 2>&1 || true
+  fail2ban-client set sshd unbanip "$src" >/dev/null 2>&1 || true
+  return $r
 }
 
 # f2b_selftest 测试地址 集合名 端口列表：0 通过 / 1 测试地址没进集合（规则写不进去）/ 2 input 链规则没覆盖端口
@@ -562,7 +597,9 @@ ask_admin_ip() {
   if yn "SSH 公网入口是直连本机的吗？（客户端直接连本机 IP；经 frp/HAProxy/容器/另一台机器转发的选 n）" $d; then
     F2B_DIRECT=1
   else
-    F2B=0; echo "已跳过 SSH 防爆破：经代理转发时请在代理那一层做限速/封禁"; return 0
+    F2B=0; echo "已跳过 SSH 防爆破：经代理转发时请在代理那一层做限速/封禁"
+    f2b_disable_sshd   # 已在跑的旧 sshd jail 会把代理地址（=整个入口）封死，关掉它
+    return 0
   fi
   [ -n "${SSH_CONNECTION:-}" ] || return 0
   local ip; ip=$(ssh_admin_ips)
