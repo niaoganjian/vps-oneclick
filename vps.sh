@@ -93,8 +93,14 @@ secure_boot_state() {
   case $b in 1) echo on ;; 0) echo off ;; *) echo unknown ;; esac
 }
 
-# 按 /proc/cpuinfo 判断 x86-64 psABI 等级（与 xanmod 官方 check_x86-64_psabi.sh 同一套标志）
+# 判断 x86-64 psABI 等级：优先用 glibc 自己的判定（ld.so --help 列出 "x86-64-v3 (supported, searched)"，
+# 与系统运行库标准一致）；取不到时退回按 /proc/cpuinfo 标志判断（与 xanmod 官方 check_x86-64_psabi.sh 同一套）
 cpu_level() {
+  local ld=/lib64/ld-linux-x86-64.so.2 v
+  if [ -x "$ld" ] && "$ld" --help 2>/dev/null | grep -q 'x86-64-v[0-9] (supported'; then
+    for v in 4 3 2; do "$ld" --help 2>/dev/null | grep -q "x86-64-v$v (supported" && { [ $v = 4 ] && v=3; echo $v; return; }; done
+    echo 1; return
+  fi
   local f; f=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
   has() { for x in "$@"; do [[ $f == *" $x "* ]] || return 1; done; }
   if has cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3; then
@@ -141,9 +147,31 @@ EOF
 
 V6CONF=/etc/sysctl.d/99-disable-ipv6.conf
 # 禁用 IPv6 是否会把自己锁在外面：是则返回 0，并把原因放进 V6_WHY
+# 本机所有地址（含回环），一行一个
+my_addrs() { ip -o addr show 2>/dev/null | awk '{split($4,a,"/"); print a[1]}'; }
+# 有没有 SSH 会话来自本机（回环或本机任一地址）= 经本机代理（frp/HAProxy 等）转进来
+ssh_via_local_proxy() {
+  local me peer; me=$(my_addrs)
+  # 带方括号的是 IPv6（去括号和端口），否则是 IPv4（只去端口）；各只去一次端口，免得截掉 IPv6 末段
+  for peer in $(ss -Htnp state established 2>/dev/null | grep -E '"sshd(-session)?"' |
+      awk '{a=$4; if (a ~ /^\[/) {sub(/^\[/,"",a); sub(/\]:[0-9]+$/,"",a); sub(/^::ffff:/,"",a)} else sub(/:[0-9]+$/,"",a); print a}' | sort -u); do
+    [[ $peer == 127.* || $peer == ::1 ]] && return 0
+    grep -qxF "$peer" <<<"$me" && return 0
+  done
+  return 1
+}
+# sshd 是否至少有一个 IPv4 监听（0.0.0.0 或非回环 IPv4）；只监听 IPv6 时禁用 IPv6 = 自断后路
+sshd_has_ipv4_listen() {
+  local p
+  for p in $(sshd_ports | tr , ' '); do
+    ss -Htln "sport = :$p" 2>/dev/null | awk '{a=$4; sub(/:[0-9]+$/,"",a); if (a=="0.0.0.0" || (a ~ /^[0-9.]+$/ && a !~ /^127\./)) f=1} END{exit !f}' && return 0
+  done
+  return 1
+}
 v6_unsafe() {
   local cli=${SSH_CONNECTION:-}; cli=${cli%% *}   # 控制台/sudo 清环境时为空
   if ! ip -4 route show default 2>/dev/null | grep -q .; then V6_WHY="没有 IPv4 默认路由"; return 0; fi
+  if ! sshd_has_ipv4_listen; then V6_WHY="sshd 没有 IPv4 监听（只监听 IPv6 或识别不到）"; return 0; fi
   # IPv4 默认路由、或任一 SSH 会话的回程，若走隧道类接口（底层可能是 IPv6，证明不了独立），禁用会连 IPv4 一起断
   local dev peer TUN='wireguard|ip6tnl|ip6gre|ipip6|ip6ip6|gre6|vxlan|geneve|tun |tap '
   dev=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
@@ -236,6 +264,9 @@ sshd_ports() {
 # 只信 SSH_CONNECTION；不扫 ss，那里会混进尚未认证的连接
 ssh_admin_ips() {
   local ip=${SSH_CONNECTION:-}; ip=${ip%% *}; ip=${ip#::ffff:}
+  # 来源是本机地址 = 经本机代理转入，放行它等于放行所有经代理来的人
+  [[ $ip == 127.* || $ip == ::1 ]] && return 0
+  grep -qxF "$ip" <<<"$(my_addrs)" && return 0
   if [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || ( $ip == *:* && $ip =~ ^[0-9A-Fa-f:]+$ ) ]]; then echo "$ip"; fi
 }
 
@@ -269,11 +300,19 @@ EOF
   # 等它起来再确认 sshd 监狱真的在工作（配置错时服务会起不来或监狱不存在）
   local i; for i in 1 2 3 4 5 6 7 8 9 10; do fail2ban-client status sshd >/dev/null 2>&1 && break; sleep 1; done
   # 经 frp 等本机代理进来的 SSH，来源都是 127.0.0.1（在白名单里），本机 fail2ban 封不到
-  if pgrep -x frpc >/dev/null 2>&1 || ss -Htnp state established 2>/dev/null | grep -E '"sshd(-session)?"' | awk '{print $4}' | grep -qE '^(127\.|\[::1\]|\[::ffff:127\.)'; then
-    echo "⚠ 检测到 SSH 经本机代理（如 frp）接入：这类连接来源都是 127.0.0.1，本机 fail2ban 封不到，请在 frp 公网入口那端做防护"
+  if pgrep -x frpc >/dev/null 2>&1 || ssh_via_local_proxy; then
+    echo "⚠ 检测到 SSH 经本机代理（frp/HAProxy 等）接入：这类连接来源都是本机地址，本机 fail2ban 封不到，请在代理的公网入口做防护"
   fi
-  if fail2ban-client status sshd >/dev/null 2>&1; then log "fail2ban 已启用，sshd 监狱工作中"
-  else echo "⚠ fail2ban 未正常工作，请查看：journalctl -u fail2ban"; F2B_FAIL=1; fi
+  if ! fail2ban-client status sshd >/dev/null 2>&1; then
+    echo "⚠ fail2ban 未正常工作，请查看：journalctl -u fail2ban"; F2B_FAIL=1; return 0
+  fi
+  # 自检：用保留测试地址真封一次，确认 nftables 里确实出现规则（宿主机禁止改 nftables 时 jail 照样"正常"但封不了）
+  local t=192.0.2.123 ok=0
+  fail2ban-client set sshd banip $t >/dev/null 2>&1 || true
+  for i in 1 2 3 4 5; do nft list ruleset 2>/dev/null | grep -qF "$t" && { ok=1; break; }; sleep 1; done
+  fail2ban-client set sshd unbanip $t >/dev/null 2>&1 || true
+  if [ $ok = 1 ]; then log "fail2ban 已启用，sshd 监狱工作中（封禁自检通过）"
+  else echo "⚠ fail2ban 运行中但封禁自检失败：nftables 规则没写进去，实际封不了；请查看 journalctl -u fail2ban"; F2B_FAIL=1; fi
 }
 
 # 时钟：chrony 同步时间（会替换系统自带的 systemd-timesyncd），时区设为北京时间
