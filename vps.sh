@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# 一键：重装 Debian 13 → 更新系统 → XanMod 内核(自动选 v1/v2/v3) → BBR+fq → 禁用 IPv6
+# 一键：重装 Debian 13 → 更新系统 → XanMod 内核(自动选 v1/v2/v3) → BBR+fq → 可选禁用 IPv6
 #
 # 用法：
 #   bash vps.sh                                    # 交互菜单（逐项选择、手动输入密码/端口）
 #   bash vps.sh reinstall [reinstall.sh 的参数…]   # 第一步：重装（清空整盘！）
 #       例：bash vps.sh reinstall --password 'xxx' --ssh-port 22
-#   bash vps.sh init                               # 第二步：重装后登录新系统执行
+#   bash vps.sh init [--disable-ipv6]              # 第二步：重装后登录新系统执行（默认保留 IPv6）
 #   bash vps.sh check                              # 重启后核对结果
 set -euo pipefail
 
@@ -161,7 +161,8 @@ EOF
 }
 
 # 各项开关默认全开；菜单里可逐项关掉
-UPG=1 TOOLS=1 KERNEL=1 BBR=1 NOV6=1
+# 禁用 IPv6 默认关：只有公网 IPv6、IPv4 是私网的机器禁用后会远程失联，必须由操作者确认后显式开启
+UPG=1 TOOLS=1 KERNEL=1 BBR=1 NOV6=0
 
 do_init() {
   export DEBIAN_FRONTEND=noninteractive
@@ -224,7 +225,7 @@ menu_init() {
   yn "安装常用工具 (curl vim htop unzip jq dig iperf3 mtr)" || TOOLS=0
   yn "安装 XanMod 内核 (自动识别 v1/v2/v3)" || KERNEL=0
   yn "开启 BBR + fq" || BBR=0
-  yn "禁用 IPv6" || NOV6=0
+  if yn "禁用 IPv6（确认本机有公网 IPv4 再选 y）" n; then NOV6=1; fi
   do_init
   # 此时改动已做完：这里读不到输入不能再说"未做任何改动"
   local r
@@ -235,7 +236,7 @@ menu_init() {
 
 menu() {
   echo "1) 重装 Debian 13（清盘）"
-  echo "2) 初始化：更新/工具/内核/BBR/禁用IPv6（重装后执行）"
+  echo "2) 初始化：更新/工具/内核/BBR/可选禁用IPv6（重装后执行）"
   echo "3) 检查结果"
   echo "0) 退出"
   local c; ask c "请选择" 2
@@ -273,7 +274,7 @@ do_check() {
 
 case ${1:-} in
   reinstall) shift; do_reinstall "$@" ;;
-  init) do_init ;;
+  init) [ "${2:-}" = --disable-ipv6 ] && NOV6=1; do_init ;;
   check) do_check ;;
   "") menu ;;
   *) sed -n '2,10p' "$0"; exit 1 ;;
