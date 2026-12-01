@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键：重装 Debian 13 → 更新系统 → XanMod 内核(自动选 v1/v2/v3) → BBR+fq → 可选禁用 IPv6
+# 一键：重装 Debian 13 → 更新系统 → XanMod 内核(自动选 v1/v2/v3) → BBR+fq → 防爆破 → 时钟 → 可选禁用 IPv6
 #
 # 用法：
 #   bash vps.sh                                    # 交互菜单（逐项选择、手动输入密码/端口）
@@ -7,6 +7,7 @@
 #       例：bash vps.sh reinstall --password 'xxx' --ssh-port 22
 #   bash vps.sh init [--disable-ipv6]              # 第二步：重装后登录新系统执行（默认保留 IPv6）
 #   bash vps.sh check                              # 重启后核对结果
+#   bash vps.sh fail2ban | clock                   # 单独装：SSH 防爆破 / 时钟同步+北京时区
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "请用 root 运行"; exit 1; }
@@ -208,9 +209,59 @@ EOF
   V6_DONE=1
 }
 
+# SSH 防爆破：fail2ban，封禁端口按 sshd 实际监听端口取（写死 22 会封错端口、等于没封）
+# Debian 13 精简版没有 auth.log，走 systemd 日志；用 nftables 封
+setup_fail2ban() {
+  local ports
+  ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | paste -sd,)
+  [ -n "$ports" ] || { echo "⚠ 读不到 sshd 端口（sshd -T 失败），跳过防爆破"; return; }
+  log "安装 fail2ban（SSH 端口 $ports：10 分钟内失败 5 次封 1 小时）"
+  apt-get install -y fail2ban python3-systemd nftables
+  cat > /etc/fail2ban/jail.d/99-vps-oneclick.conf <<EOF
+[DEFAULT]
+backend = systemd
+banaction = nftables-multiport
+banaction_allports = nftables-allports
+bantime = 1h
+findtime = 10m
+maxretry = 5
+ignoreip = 127.0.0.1/8 ::1
+
+[sshd]
+enabled = true
+port = $ports
+# OpenSSH 10（Debian 13）的登录失败由 sshd-session 进程记录，自带规则只匹配 _COMM=sshd → 一条都抓不到
+# 改为按 ssh 服务过滤；aggressive 才能匹配公钥认证失败（"Connection closed by authenticating user"）
+filter = sshd[mode=aggressive]
+journalmatch = _SYSTEMD_UNIT=ssh.service
+EOF
+  systemctl enable fail2ban >/dev/null 2>&1
+  systemctl restart fail2ban
+  # 等它起来再确认 sshd 监狱真的在工作（配置错时服务会起不来或监狱不存在）
+  local i; for i in 1 2 3 4 5 6 7 8 9 10; do fail2ban-client status sshd >/dev/null 2>&1 && break; sleep 1; done
+  if fail2ban-client status sshd >/dev/null 2>&1; then log "fail2ban 已启用，sshd 监狱工作中"
+  else echo "⚠ fail2ban 未正常工作，请查看：journalctl -u fail2ban"; fi
+}
+
+# 时钟：chrony 同步时间（会替换系统自带的 systemd-timesyncd），时区设为北京时间
+# SS2022 等协议对时间敏感，时间偏差大会连不上
+setup_clock() {
+  log "安装 chrony 并设置时区 Asia/Shanghai"
+  apt-get install -y chrony
+  timedatectl set-timezone Asia/Shanghai
+  systemctl enable chrony >/dev/null 2>&1
+  systemctl restart chrony
+  # 最多等 30 秒同步上；同步不上只提示，不中止
+  if chronyc -n waitsync 6 0.5 0 5 >/dev/null 2>&1; then log "时间已同步：$(date '+%F %T %Z')"
+  else echo "⚠ 30 秒内未完成同步，稍后可用 chronyc tracking 查看"; fi
+}
+
+# 单独从菜单/命令行执行时也会跑 apt，同样要先过 IPv6 预检
+run_alone() { export DEBIAN_FRONTEND=noninteractive; v6_preflight; apt-get update; "$1"; }
+
 # 各项开关默认全开；菜单里可逐项关掉
 # 禁用 IPv6 默认关：只有公网 IPv6、IPv4 是私网的机器禁用后会远程失联，必须由操作者确认后显式开启
-UPG=1 TOOLS=1 KERNEL=1 BBR=1 NOV6=0
+UPG=1 TOOLS=1 KERNEL=1 BBR=1 F2B=1 CLOCK=1 NOV6=0
 
 do_init() {
   export DEBIAN_FRONTEND=noninteractive
@@ -224,6 +275,8 @@ do_init() {
   fi
   [ $KERNEL = 1 ] && install_kernel
   [ $BBR = 1 ] && enable_bbr
+  [ $F2B = 1 ] && setup_fail2ban
+  [ $CLOCK = 1 ] && setup_clock
   [ $NOV6 = 1 ] && disable_ipv6
   # 只即时应用本轮写的配置（不用 sysctl --system，免得重载上次残留的禁用 IPv6 配置把 IPv6 SSH 断掉）
   if [ -f "$V6CONF" ] && [ "${V6_DONE:-0}" != 1 ]; then
@@ -275,6 +328,8 @@ menu_init() {
   yn "安装常用工具 (curl vim htop unzip jq dig iperf3 mtr)" || TOOLS=0
   yn "安装 XanMod 内核 (自动识别 v1/v2/v3)" || KERNEL=0
   yn "开启 BBR + fq" || BBR=0
+  yn "SSH 防爆破 (fail2ban)" || F2B=0
+  yn "时钟同步 (chrony + 北京时区)" || CLOCK=0
   if yn "禁用 IPv6（确认本机有公网 IPv4 再选 y）" n; then NOV6=1; fi
   do_init
   # 此时改动已做完：这里读不到输入不能再说"未做任何改动"
@@ -288,14 +343,18 @@ menu_init() {
 
 menu() {
   echo "1) 重装 Debian 13（清盘）"
-  echo "2) 初始化：更新/工具/内核/BBR/可选禁用IPv6（重装后执行）"
+  echo "2) 初始化：更新/工具/内核/BBR/防爆破/时钟/可选禁用IPv6（重装后执行）"
   echo "3) 检查结果"
+  echo "4) SSH 防爆破（fail2ban）"
+  echo "5) 时钟同步（chrony + 北京时区）"
   echo "0) 退出"
   local c; ask c "请选择" 2
   case $c in
     1) menu_reinstall ;;
     2) menu_init ;;
     3) do_check ;;
+    4) run_alone setup_fail2ban ;;
+    5) run_alone setup_clock ;;
     *) exit 0 ;;
   esac
 }
@@ -321,6 +380,14 @@ do_check() {
     if v=$(ip -6 addr show 2>/dev/null); then echo "IPv6地址: $(grep -c inet6 <<<"$v" || true) 个"
     else echo "IPv6地址: 查询失败"; bad=1; fi
   fi
+  if command -v fail2ban-client >/dev/null; then
+    v=$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Currently banned/{gsub(/[ 	]/,"",$2); print "工作中，当前封禁 "$2" 个"}')
+    echo "防爆破:   ${v:-fail2ban 未正常工作}"
+  else echo "防爆破:   未安装"; fi
+  if command -v chronyc >/dev/null; then
+    v=$(chronyc -n tracking 2>/dev/null | awk -F': ' '/Leap status/{print $2}')
+    echo "时钟:     chrony $([ "$v" = Normal ] && echo 已同步 || echo "未同步(${v:-无响应})")，$(date '+%F %T %Z')"
+  else echo "时钟:     $(timedatectl show -p NTPSynchronized --value 2>/dev/null | sed 's/yes/已同步/;s/no/未同步/')（未装 chrony），$(date '+%F %T %Z')"; fi
   [ $bad = 0 ] || { echo "有查询失败"; return 1; }
 }
 
@@ -328,6 +395,8 @@ case ${1:-} in
   reinstall) shift; do_reinstall "$@" ;;
   init) [ "${2:-}" = --disable-ipv6 ] && NOV6=1; do_init ;;
   check) do_check ;;
+  fail2ban) run_alone setup_fail2ban ;;
+  clock) run_alone setup_clock ;;
   "") menu ;;
-  *) sed -n '2,10p' "$0"; exit 1 ;;
+  *) sed -n '2,11p' "$0"; exit 1 ;;
 esac
