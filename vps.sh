@@ -22,7 +22,8 @@ do_reinstall() {
   # reinstall.sh 不带 --username 会交互询问，一键场景默认 root
   [[ " $* " == *" --username "* ]] || set -- --username root "$@"
   bash reinstall.sh debian 13 "$@"
-  log "3 秒后重启开始重装；装好后重新下载本脚本执行：bash vps.sh init"
+  # 新系统是精简版，没有 curl，只有 wget
+  log "3 秒后重启开始重装；装好后用 wget（新系统无 curl）重新下载本脚本执行：bash vps.sh init"
   sleep 3
   reboot
 }
