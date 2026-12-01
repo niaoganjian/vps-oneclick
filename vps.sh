@@ -180,6 +180,8 @@ v6_unsafe() {
   fi
   if ! ip -4 route show default 2>/dev/null | grep -q .; then V6_WHY="没有 IPv4 默认路由"; return 0; fi
   if ! sshd_has_ipv4_listen; then V6_WHY="sshd 没有 IPv4 监听（只监听 IPv6 或识别不到）"; return 0; fi
+  # 经本机代理/容器转入的会话：真正的公网入口可能是 IPv6（如 Docker 发布端口），证明不了 IPv4 入口
+  if ssh_via_local_proxy; then V6_WHY="有 SSH 会话经本机代理或容器转入，公网入口可能依赖 IPv6"; return 0; fi
   # IPv4 默认路由、或任一 SSH 会话的回程，若走隧道类接口（底层可能是 IPv6，证明不了独立），禁用会连 IPv4 一起断
   local dev peer TUN='wireguard|ip6tnl|ip6gre|ipip6|ip6ip6|gre6|vxlan|geneve|tun |tap '
   dev=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
@@ -283,6 +285,12 @@ setup_fail2ban() {
   local ports admin
   ports=$(sshd_ports)
   [ -n "$ports" ] || { echo "⚠ 识别不到 sshd 实际监听端口，为免封错端口，跳过防爆破"; F2B_FAIL=1; return 0; }
+  # SSH 经共享代理/容器转入：所有失败都记在代理地址上，封它 = 把整个入口（包括你自己）封掉 → 不启用
+  if ssh_via_local_proxy; then
+    echo "⚠ 当前 SSH 经本机代理或容器转入，sshd 只能看到代理地址，启用封禁会把整个入口连同你自己一起封掉；"
+    echo "  已跳过 SSH 防爆破，请在能看到真实客户端 IP 的公网入口（代理那一层）做限速/封禁"
+    F2B_FAIL=1; return 0
+  fi
   admin=${F2B_ADMIN:-}   # 只放行管理员明确确认过的地址（菜单里询问；命令行可用 F2B_ADMIN=IP）
   log "安装 fail2ban（SSH 端口 $ports；白名单：本机回环${admin:+ + 已确认的管理来源 $admin}）"
   apt-get install -y fail2ban python3-systemd nftables
@@ -322,9 +330,10 @@ EOF
   # 还要核对：引用 sshd 封禁集合的规则覆盖了 sshd 实际监听的每个端口（旧 jail.local 写死 port 会覆盖本配置）
   if [ $ok = 1 ]; then
     local rules p miss=""
-    rules=$(nft list ruleset 2>/dev/null | grep -E 'addr-set-sshd' | grep -E 'dport' || true)
+    # 只认挂在 hook input 链上的规则（挂到 forward 等链时，发往本机 sshd 的流量根本不经过）
+    rules=$(nft list ruleset 2>/dev/null | awk '/^[[:space:]]*chain /{hook=""} /hook input/{hook="input"} hook=="input" && /addr-set-sshd/ && /dport/' || true)
     for p in ${ports//,/ }; do grep -qE "dport (\{ )?([0-9]+, )*$p([,} ]|$)" <<<"$rules" || miss+=" $p"; done
-    [ -z "$miss" ] || { ok=2; echo "⚠ 封禁规则没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local 等配置覆盖了 port，请检查 /etc/fail2ban/）"; }
+    [ -z "$miss" ] || { ok=2; echo "⚠ input 链上的封禁规则没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local / nftables-common.local 等配置覆盖了 port 或挂链，请检查 /etc/fail2ban/）"; }
   fi
   if [ $ok = 1 ]; then log "fail2ban 已启用，sshd 监狱工作中（封禁自检通过）"
   elif [ $ok = 2 ]; then F2B_FAIL=1   # 原因上面已说明：端口没覆盖
