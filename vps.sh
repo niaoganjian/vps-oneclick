@@ -94,6 +94,8 @@ do_init() {
   log "更新系统"
   apt-get update
   apt-get "${o[@]}" full-upgrade -y
+  log "安装常用工具"
+  apt-get "${o[@]}" install -y curl vim htop unzip jq dnsutils iperf3 mtr-tiny
   install_kernel
   enable_bbr
   disable_ipv6
