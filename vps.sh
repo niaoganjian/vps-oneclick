@@ -274,7 +274,13 @@ setup_clock() {
   # timesyncd 配了自定义时间源（可能是只放行内网 NTP 的环境）：替换会丢源，保留不动
   if grep -hsqE '^[[:space:]]*(NTP|FallbackNTP)[[:space:]]*=[[:space:]]*[^[:space:]]' \
       /etc/systemd/timesyncd.conf /etc/systemd/timesyncd.conf.d/*.conf; then
-    log "timesyncd 配置了自定义时间源，保留它不替换；已设时区 Asia/Shanghai"; return 0
+    log "timesyncd 配置了自定义时间源，保留它不替换；已设时区 Asia/Shanghai"
+    # 只有配置不够：确认真有校时服务在跑；都没有就按原配置拉起 timesyncd
+    if systemctl is-active -q chrony || systemctl is-active -q systemd-timesyncd; then return 0; fi
+    if systemctl enable --now systemd-timesyncd >/dev/null 2>&1 && systemctl is-active -q systemd-timesyncd; then
+      log "已按原配置启动 systemd-timesyncd"
+    else CLOCK_FAIL=1; CLOCK_NOSYNC=1; echo "⚠ 有自定义时间源配置，但没有任何校时服务在运行，也启动不了 timesyncd"; fi
+    return 0
   fi
   log "安装 chrony 并设置时区 Asia/Shanghai"
   # 安装 chrony 会顺带卸掉 timesyncd：中途失败也要把校时服务恢复回来
