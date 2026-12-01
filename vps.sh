@@ -2,6 +2,7 @@
 # 一键：重装 Debian 13 → 更新系统 → XanMod 内核(自动选 v1/v2/v3) → BBR+fq → 禁用 IPv6
 #
 # 用法：
+#   bash vps.sh                                    # 交互菜单（逐项选择、手动输入密码/端口）
 #   bash vps.sh reinstall [reinstall.sh 的参数…]   # 第一步：重装（清空整盘！）
 #       例：bash vps.sh reinstall --password 'xxx' --ssh-port 22
 #   bash vps.sh init                               # 第二步：重装后登录新系统执行
@@ -88,20 +89,73 @@ EOF
   fi
 }
 
+# 各项开关默认全开；菜单里可逐项关掉
+UPG=1 TOOLS=1 KERNEL=1 BBR=1 NOV6=1
+
 do_init() {
   export DEBIAN_FRONTEND=noninteractive
   local o=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
-  log "更新系统"
   apt-get update
-  apt-get "${o[@]}" full-upgrade -y
-  log "安装常用工具"
-  apt-get "${o[@]}" install -y curl vim htop unzip jq dnsutils iperf3 mtr-tiny
-  install_kernel
-  enable_bbr
-  disable_ipv6
+  if [ $UPG = 1 ]; then log "更新系统"; apt-get "${o[@]}" full-upgrade -y; fi
+  if [ $TOOLS = 1 ]; then
+    log "安装常用工具"
+    apt-get "${o[@]}" install -y curl vim htop unzip jq dnsutils iperf3 mtr-tiny
+  fi
+  [ $KERNEL = 1 ] && install_kernel
+  [ $BBR = 1 ] && enable_bbr
+  [ $NOV6 = 1 ] && disable_ipv6
   sysctl --system >/dev/null
   apt-get autoremove -y
-  log "完成。请重启：reboot；重启后执行 bash vps.sh check 核对"
+  log "完成。重启后执行 bash vps.sh check 核对"
+}
+
+# ---------- 交互菜单 ----------
+# 从 /dev/tty 读，避免脚本被管道执行时读到脚本本身
+ask() { local a; read -rp "$1 [$2]: " a </dev/tty; echo "${a:-$2}"; }
+yn() { [[ $(ask "$1 (y/n)" "${2:-y}") =~ ^[Yy] ]]; }
+
+menu_reinstall() {
+  local args=() p1 p2 key port
+  case $(ask "新系统登录方式：1=密码 2=SSH公钥" 1) in
+    2) key=$(ask "粘贴公钥（ssh-ed25519 ...）" "")
+       [ -n "$key" ] || { echo "公钥不能为空"; exit 1; }
+       args+=(--ssh-key "$key") ;;
+    *) while :; do
+         read -rsp "新 root 密码: " p1 </dev/tty; echo
+         read -rsp "再输一次: " p2 </dev/tty; echo
+         [ -n "$p1" ] && [ "$p1" = "$p2" ] && break
+         echo "两次不一致或为空，重输"
+       done
+       args+=(--password "$p1") ;;
+  esac
+  port=$(ask "SSH 端口" 22)
+  [ "$port" = 22 ] || args+=(--ssh-port "$port")
+  echo "⚠ 将清空整块硬盘重装 Debian 13，登录方式与端口如上。"
+  [ "$(ask "确认请输入 yes" no)" = yes ] || { echo "已取消"; exit 0; }
+  do_reinstall "${args[@]}"
+}
+
+menu_init() {
+  yn "更新系统 (full-upgrade)" || UPG=0
+  yn "安装常用工具 (curl vim htop unzip jq dig iperf3 mtr)" || TOOLS=0
+  yn "安装 XanMod 内核 (自动识别 v1/v2/v3)" || KERNEL=0
+  yn "开启 BBR + fq" || BBR=0
+  yn "禁用 IPv6" || NOV6=0
+  do_init
+  if yn "现在重启" y; then reboot; fi
+}
+
+menu() {
+  echo "1) 重装 Debian 13（清盘）"
+  echo "2) 初始化：更新/工具/内核/BBR/禁用IPv6（重装后执行）"
+  echo "3) 检查结果"
+  echo "0) 退出"
+  case $(ask "请选择" 2) in
+    1) menu_reinstall ;;
+    2) menu_init ;;
+    3) do_check ;;
+    *) exit 0 ;;
+  esac
 }
 
 do_check() {
@@ -116,5 +170,6 @@ case ${1:-} in
   reinstall) shift; do_reinstall "$@" ;;
   init) do_init ;;
   check) do_check ;;
-  *) sed -n '2,9p' "$0"; exit 1 ;;
+  "") menu ;;
+  *) sed -n '2,10p' "$0"; exit 1 ;;
 esac
