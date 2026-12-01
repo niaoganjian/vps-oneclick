@@ -13,7 +13,24 @@ set -euo pipefail
 
 log() { echo -e "\033[32m==> $*\033[0m"; }
 
+# 校验要交给安装器的公钥：它会成为唯一凭据（密码登录被关），残缺就永远登不上
+# 只接受内联公钥或本地文件；URL / github: 等远程来源无法预先校验，拒绝
+check_pubkey() {
+  local k=$1 tf fp
+  command -v ssh-keygen >/dev/null || { echo "本机没有 ssh-keygen，无法校验公钥，已取消"; exit 1; }
+  if [ -f "$k" ]; then tf=$k
+  elif [[ $k == ssh-* || $k == ecdsa-* || $k == sk-* ]]; then tf=$(mktemp); printf '%s\n' "$k" > "$tf"
+  else echo "--ssh-key 只支持内联公钥或本地文件，已取消"; exit 1; fi
+  fp=$(ssh-keygen -lf "$tf" 2>/dev/null) || { [ "$tf" = "$k" ] || rm -f "$tf"; echo "公钥无效（不完整或格式错），已取消"; exit 1; }
+  [ "$tf" = "$k" ] || rm -f "$tf"
+  echo "公钥指纹：$fp"
+}
+
 do_reinstall() {
+  local i a=("$@")
+  for ((i = 0; i < ${#a[@]}; i++)); do
+    [ "${a[i]}" = --ssh-key ] && check_pubkey "${a[i+1]:-}"
+  done
   cd /root
   # 国外走 GitHub，失败再走国内镜像 cnb.cool
   curl -fsSLo reinstall.sh https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh \
@@ -25,18 +42,28 @@ do_reinstall() {
   fi
   # reinstall.sh 不带 --username 会交互询问，一键场景默认 root
   [[ " $* " == *" --username "* ]] || set -- --username root "$@"
-  bash reinstall.sh debian 13 "$@"
-  # 走到这里重装启动项已写好：此后被中断必须撤销，否则下次随便一重启就清盘
-  trap 'echo "已中断，撤销重装启动项"; bash /root/reinstall.sh reset; exit 1' INT TERM
+  # 从这里起 reinstall.sh 可能已写下一次启动项：任何中断/失败都要撤销，否则下次随便一重启就清盘
+  undo() {
+    trap - INT TERM HUP
+    echo "未完成重启，撤销重装启动项…"
+    if bash /root/reinstall.sh reset; then echo "已撤销，系统未改动"
+    else echo "⚠ 撤销失败！重启前务必手动执行：bash /root/reinstall.sh reset"; fi
+    exit 1
+  }
+  trap undo INT TERM HUP
+  bash reinstall.sh debian 13 "$@" || undo
   # 新系统是精简版，curl 和 wget 都没有，要先 apt 装 curl
   log "立即重启开始重装；装好后先 apt-get update && apt-get install -y curl，再下载本脚本执行：bash vps.sh"
-  reboot || { echo "reboot 失败，撤销重装启动项"; bash /root/reinstall.sh reset; exit 1; }
+  reboot || undo
 }
 
-# Secure Boot 开着时 XanMod（未签名）会被拒绝引导 → 开不了机
-secure_boot_on() {
-  local v; v=$(ls /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | head -1)
-  [ -n "$v" ] && [ "$(od -An -t u1 -j4 -N1 "$v" | tr -d ' ')" = 1 ]
+# Secure Boot 状态：on / off / unknown。XanMod 未签名，开着会被拒绝引导 → 开不了机
+secure_boot_state() {
+  [ -d /sys/firmware/efi ] || { echo off; return; }   # 传统 BIOS 引导，没有 Secure Boot
+  local v b; v=$(ls /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | head -1)
+  [ -n "$v" ] || { echo unknown; return; }
+  b=$(od -An -t u1 -j4 -N1 "$v" 2>/dev/null | tr -d ' ')
+  case $b in 1) echo on ;; 0) echo off ;; *) echo unknown ;; esac
 }
 
 # 按 /proc/cpuinfo 判断 x86-64 psABI 等级（与 xanmod 官方 check_x86-64_psabi.sh 同一套标志）
@@ -55,10 +82,10 @@ install_kernel() {
     log "非 x86_64（$(uname -m)），XanMod 不支持，保留 Debian 自带内核（已支持 BBR）"
     return
   fi
-  if secure_boot_on; then
-    log "检测到 Secure Boot 已开启，XanMod 未签名会导致无法引导，跳过，保留 Debian 内核"
-    return
-  fi
+  case $(secure_boot_state) in
+    on) log "Secure Boot 已开启，XanMod 未签名会导致无法引导，跳过，保留 Debian 内核"; return ;;
+    unknown) log "UEFI 机器但读不到 Secure Boot 状态，为防开不了机，跳过 XanMod，保留 Debian 内核"; return ;;
+  esac
   local lv pkg; lv=$(cpu_level)
   case $lv in
     3) pkg=linux-xanmod-x64v3 ;;
@@ -82,11 +109,13 @@ enable_bbr() {
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
+  sysctl -q -p /etc/sysctl.d/99-bbr.conf
 }
 
+V6CONF=/etc/sysctl.d/99-disable-ipv6.conf
 disable_ipv6() {
   # 没有 IPv4 出口、或当前 SSH 是经 IPv6 连进来的：禁用会把自己锁在外面，跳过
-  local cli=${SSH_CONNECTION%% *}
+  local cli=${SSH_CONNECTION:-}; cli=${cli%% *}   # 控制台/sudo 清环境时为空，按非 IPv6 处理
   if ! ip -4 route show default 2>/dev/null | grep -q .; then
     log "没有 IPv4 默认路由，禁用 IPv6 会失联，跳过"; return
   fi
@@ -94,24 +123,27 @@ disable_ipv6() {
     log "当前 SSH 经 IPv6($cli) 连入，禁用会立即断开，跳过；请改用 IPv4 登录后再执行"; return
   fi
   log "禁用 IPv6"
-  cat > /etc/sysctl.d/99-disable-ipv6.conf <<'EOF'
-net.ipv6.conf.all.disable_ipv6 = 1
-net.ipv6.conf.default.disable_ipv6 = 1
-net.ipv6.conf.lo.disable_ipv6 = 1
-EOF
-  # ifupdown 里残留的 inet6 段在禁用后会让 networking 启动报错，注释掉整段（含 interfaces.d）
-  # 备份放 /root：放进 interfaces.d 会被 source 进去
+  # 先改网络文件（ifupdown 残留 inet6 段在禁用后会让 networking 报错），全部成功后再写 sysctl
+  # 备份放 /root：放进 interfaces.d 会被 source 进去；备份失败即中止
   local f bak; bak=/root/interfaces-bak-$(date +%Y%m%d%H%M%S)
   for f in /etc/network/interfaces /etc/network/interfaces.d/*; do
     [ -f "$f" ] && grep -qE '^\s*iface\s+\S+\s+inet6' "$f" || continue
-    mkdir -p "$bak" && cp -a "$f" "$bak/"
-    # 段落结束于下一条顶层指令（但另一个 inet6 iface 仍属要注释的部分）；source 行路径含 inet6 也照常保留
+    mkdir -p "$bak"
+    cp -a "$f" "$bak/"
+    # 段落结束于下一条 ifupdown 顶层指令（另一个 inet6 iface 仍要注释）；source 行等照常保留
     awk '/^[[:space:]]*iface[[:space:]]+[^[:space:]]+[[:space:]]+inet6([[:space:]]|$)/{c=1; print "#" $0; next}
-         c && /^[[:space:]]*(iface|auto|allow-|source|mapping|no-auto-down|no-scripts)/{c=0}
+         c && /^[[:space:]]*(iface|auto|allow-[^[:space:]]+|source|source-directory|mapping|rename|no-auto-down|no-scripts)([[:space:]]|$)/{c=0}
          { print (c ? "#" : "") $0 }' "$f" > "$f.new"
     mv "$f.new" "$f"
     log "已注释 $f 里的 inet6 段（备份在 $bak）"
   done
+  cat > "$V6CONF" <<'EOF'
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 1
+EOF
+  sysctl -q -p "$V6CONF"
+  V6_DONE=1
 }
 
 # 各项开关默认全开；菜单里可逐项关掉
@@ -129,7 +161,10 @@ do_init() {
   [ $KERNEL = 1 ] && install_kernel
   [ $BBR = 1 ] && enable_bbr
   [ $NOV6 = 1 ] && disable_ipv6
-  sysctl --system >/dev/null
+  # 只即时应用本轮写的配置（不用 sysctl --system，免得重载上次残留的禁用 IPv6 配置把 IPv6 SSH 断掉）
+  if [ -f "$V6CONF" ] && [ "${V6_DONE:-0}" != 1 ]; then
+    log "注意：$V6CONF 是之前留下的，本轮未应用，但下次开机会生效；不想禁用请删掉它"
+  fi
   apt-get autoremove -y
   log "完成。重启后执行 bash vps.sh check 核对"
 }
@@ -142,16 +177,11 @@ ask() { local __a; read -rp "$2 [$3]: " __a </dev/tty || die_input; printf -v "$
 yn() { local __r; ask __r "$1 (y/n)" "${2:-y}"; [[ $__r =~ ^[Yy] ]]; }
 
 menu_reinstall() {
-  local args=() p1 p2 key="" port mode tf fp confirm
+  local args=() p1 p2 key="" port mode confirm
   ask mode "新系统登录方式：1=密码 2=SSH公钥" 1
   case $mode in
     2) ask key "粘贴公钥（ssh-ed25519 ...）" ""
-       # 公钥会成为唯一凭据（密码登录被关），粘贴不全就永远登不上：必须能被 ssh-keygen 解析
-       command -v ssh-keygen >/dev/null || { echo "本机没有 ssh-keygen，无法校验公钥，已取消"; exit 1; }
-       tf=$(mktemp); printf '%s\n' "$key" > "$tf"
-       fp=$(ssh-keygen -lf "$tf" 2>/dev/null) || { rm -f "$tf"; echo "公钥无效（不完整或格式错），已取消"; exit 1; }
-       rm -f "$tf"
-       echo "公钥指纹：$fp"
+       check_pubkey "$key"   # 确认前先校验并显示指纹（do_reinstall 里还会再校验一次）
        args+=(--ssh-key "$key") ;;
     *) while :; do
          read -rsp "新 root 密码: " p1 </dev/tty || die_input; echo
@@ -182,7 +212,11 @@ menu_init() {
   yn "开启 BBR + fq" || BBR=0
   yn "禁用 IPv6" || NOV6=0
   do_init
-  if yn "现在重启" y; then reboot; fi
+  # 此时改动已做完：这里读不到输入不能再说"未做任何改动"
+  local r
+  read -rp "现在重启？(y/n) [y]: " r </dev/tty || { echo; echo "初始化改动已保留，尚未重启；请手动 reboot"; exit 1; }
+  if [[ ${r:-y} =~ ^[Yy] ]]; then reboot; fi
+  echo "未重启；新内核等改动要重启后才生效"
 }
 
 menu() {
@@ -200,16 +234,24 @@ menu() {
 }
 
 do_check() {
+  local bad=0 v f on=""
   echo "内核:     $(uname -r)"
-  echo "拥塞控制: $(sysctl -n net.ipv4.tcp_congestion_control)"
-  echo "队列:     $(sysctl -n net.core.default_qdisc)"
-  local v6 a
-  if [ ! -d /proc/sys/net/ipv6 ]; then v6=内核已无IPv6
-  else v6=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null) || v6=查询失败; fi
-  echo "IPv6禁用: $v6"
-  if a=$(ip -6 addr show scope global 2>/dev/null); then
-    echo "IPv6地址: $(grep -c inet6 <<<"$a" || true) 个"
-  else echo "IPv6地址: 查询失败"; fi
+  v=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) || { v=查询失败; bad=1; }
+  echo "拥塞控制: $v"
+  v=$(sysctl -n net.core.default_qdisc 2>/dev/null) || { v=查询失败; bad=1; }
+  echo "队列:     $v"
+  if [ ! -d /proc/sys/net/ipv6 ]; then
+    echo "IPv6:     内核已无 IPv6"
+  else
+    # 全局开关为 1 时个别接口仍可能开着，逐接口看
+    for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+      [ "$(cat "$f" 2>/dev/null)" = 1 ] || on+=" $(basename "$(dirname "$f")")"
+    done
+    echo "IPv6:     ${on:+未禁用的接口:$on}${on:-所有接口已禁用}"
+    if v=$(ip -6 addr show 2>/dev/null); then echo "IPv6地址: $(grep -c inet6 <<<"$v" || true) 个"
+    else echo "IPv6地址: 查询失败"; bad=1; fi
+  fi
+  [ $bad = 0 ] || { echo "有查询失败"; return 1; }
 }
 
 case ${1:-} in
