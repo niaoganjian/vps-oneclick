@@ -150,13 +150,18 @@ v6_unsafe() {
   if [ -n "$dev" ] && ip -d link show dev "$dev" 2>/dev/null | grep -qE "$TUN"; then
     V6_WHY="IPv4 默认路由走的是隧道接口 $dev"; return 0
   fi
+  # frpc 在跑：管理入口可能就是它，而它的上游可能只走 IPv6（控制台执行时没有 SSH 会话也要拦）
+  if pgrep -x frpc >/dev/null 2>&1; then V6_WHY="检测到 frpc 在运行，管理入口可能经它接入，无法确认其不依赖 IPv6"; return 0; fi
   # 回程要带上本机地址查（ip route get 对端 from 本机）：有按源地址选路的策略路由时只看对端会查错
-  local loc pr
+  local loc pr myaddrs
+  myaddrs=$(ip -o addr show 2>/dev/null | awk '{split($4,a,"/"); print a[1]}')
   while read -r loc peer; do
     loc=$(sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/:[0-9]+$//' <<<"$loc")
     peer=$(sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/:[0-9]+$//' <<<"$peer")
-    # 来源是本机回环：多半经 frp 等本机代理转进来，代理自身走什么协议无法判断 → 不禁用
-    if [[ $peer == 127.* || $peer == ::1 ]]; then V6_WHY="有 SSH 会话经本机代理（来源 $peer，如 frp）接入，无法确认其不依赖 IPv6"; return 0; fi
+    # 来源是本机回环或本机任一地址：多半经 frp 等本机代理转进来，代理自身走什么协议无法判断 → 不禁用
+    if [[ $peer == 127.* || $peer == ::1 ]] || grep -qxF "$peer" <<<"$myaddrs"; then
+      V6_WHY="有 SSH 会话经本机代理（来源 $peer，如 frp）接入，无法确认其不依赖 IPv6"; return 0
+    fi
     [[ $peer =~ ^[0-9.]+$ && $loc =~ ^[0-9.]+$ ]] || continue   # IPv6 会话前面已处理
     pr=$(ip -4 route get "$peer" from "$loc" 2>/dev/null) || { V6_WHY="查不到 SSH 会话($peer) 的回程路由"; return 0; }
     dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$pr")
@@ -242,20 +247,18 @@ setup_fail2ban() {
   admin=$(ssh_admin_ips)
   log "安装 fail2ban（SSH 端口 $ports；白名单：本机回环${admin:+ + 当前 SSH 来源 $admin}）"
   apt-get install -y fail2ban python3-systemd nftables
+  # 全部只写在 [sshd] 里：写进 [DEFAULT] 会改掉本机其他 jail（如 nginx 读日志文件的）的后端，让它们静默失效
   cat > /etc/fail2ban/jail.d/99-vps-oneclick.conf <<EOF
-[DEFAULT]
+[sshd]
+enabled = true
+port = $ports
 backend = systemd
 banaction = nftables-multiport
-banaction_allports = nftables-allports
 bantime = 1h
 findtime = 10m
 maxretry = 5
 # 当前管理员来源 IP 一并放行：nftables 封禁会连已建立的会话一起断
 ignoreip = 127.0.0.1/8 ::1 $admin
-
-[sshd]
-enabled = true
-port = $ports
 # OpenSSH 10（Debian 13）登录失败由 sshd-session 记录，自带规则只认 _COMM=sshd → 一条都抓不到
 # 按进程名匹配（不绑服务单元名，ssh.socket/自定义单元也能收到）；aggressive 才能匹配公钥认证失败
 filter = sshd[mode=aggressive]
