@@ -301,9 +301,19 @@ setup_fail2ban() {
       if systemctl is-active -q fail2ban; then systemctl restart fail2ban 2>/dev/null || true; sleep 3; fi
       echo "  已关闭本机 sshd 封禁（jail.d/vps-oneclick.local 写入 enabled = false）"
     fi
-    if fail2ban-client status sshd >/dev/null 2>&1; then
-      echo "⚠ sshd 封禁仍在运行（被 jail.local 等更高优先级配置启用），入口仍有被整体封死的风险，请手动处理"
+    # 离线解析合并后的最终配置（服务停着也能查）：后加载的 jail.d/zz-*.local 等可能把 enabled 又改回 true
+    if command -v fail2ban-client >/dev/null && fail2ban-client -d 2>/dev/null | grep -qF "['add', 'sshd'"; then
+      echo "⚠ 合并后的配置里 sshd jail 仍被启用（被更后加载的 /etc/fail2ban/jail.d/*.local 或 jail.local 覆盖），入口仍有被整体封死的风险，请手动处理"
+    elif fail2ban-client status sshd >/dev/null 2>&1; then
+      echo "⚠ sshd 封禁仍在运行，入口仍有被整体封死的风险，请手动处理"
     fi
+    F2B_FAIL=1; return 0
+  fi
+  # 不是经 SSH 执行（控制台）时，看不到任何会话，判断不了 SSH 入口是否经代理/容器转入：
+  # 除非管理员明确确认是直连（菜单询问 / 命令行 F2B_DIRECT=1），否则不启用按来源封禁
+  if [ -z "${SSH_CONNECTION:-}" ] && [ "${F2B_DIRECT:-0}" != 1 ]; then
+    echo "⚠ 当前不是经 SSH 执行，无法判断 SSH 公网入口是直连还是经代理/容器转入；为免把整个入口封死，跳过防爆破"
+    echo "  确认是直连时：在菜单里选「是」，或执行 F2B_DIRECT=1 bash vps.sh fail2ban"
     F2B_FAIL=1; return 0
   fi
   admin=${F2B_ADMIN:-}   # 只放行管理员明确确认过的地址（菜单里询问；命令行可用 F2B_ADMIN=IP）
@@ -345,7 +355,8 @@ EOF
   # set -e 下函数返回非零会直接退出脚本，必须用 && || 接住返回码
   f2b_selftest 192.0.2.123 addr-set-sshd "$ports" && rc=0 || rc=$?
   # sshd 开着 IPv6 且系统没禁 IPv6：IPv6 也要单独测（table_family=ip 等配置会让 IPv6 完全没封）
-  if [ $rc = 0 ] && sshd_listens_ipv6 && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = 0 ]; then
+  # 逐接口看（全局 all=1 时个别网卡仍可能开着 IPv6）
+  if [ $rc = 0 ] && sshd_listens_ipv6 && v6_any_on; then
     f2b_selftest 2001:db8::123 addr6-set-sshd "$ports" && rc=0 || rc=$?
   fi
   case $rc in
@@ -370,12 +381,12 @@ f2b_selftest() {
   fail2ban-client set sshd banip "$t" >/dev/null 2>&1 || true
   for i in 1 2 3 4 5; do nft list ruleset 2>/dev/null | grep -qF "$t" && { in=1; break; }; sleep 1; done
   # 只认挂在 hook input 链上、引用该集合并按端口封禁的规则
-  rules=$(nft list ruleset 2>/dev/null | awk -v s="@$set" '/^[[:space:]]*chain /{hook=""} /hook input/{hook="input"} hook=="input" && index($0,s) && /tcp dport/' || true)
+  rules=$(nft list ruleset 2>/dev/null | awk -v s="@$set" '/^[[:space:]]*chain /{hook=""} /hook input/{hook="input"} hook=="input" && index($0,s) && /tcp dport/ && /(reject|drop)/' || true)
   fail2ban-client set sshd unbanip "$t" >/dev/null 2>&1 || true
   [ $in = 1 ] || { echo "⚠ 测试地址 $t 没能进入封禁集合 $set（nftables 规则没写进去，或该地址族未被封禁）"; return 1; }
   for p in ${ports//,/ }; do grep -qE "tcp dport (\{ )?([0-9]+, )*$p([,} ]|$)" <<<"$rules" || miss+=" $p"; done
   [ -z "$miss" ] && return 0
-  echo "⚠ input 链上的封禁规则（$set）没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local / nftables-common.local 等配置覆盖了 port、协议、挂链或地址族，请检查 /etc/fail2ban/）"
+  echo "⚠ input 链上会拒绝/丢弃的封禁规则（$set）没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local / nftables-common.local 等配置覆盖了 port、协议、挂链或地址族，请检查 /etc/fail2ban/）"
   return 2
 }
 
@@ -497,6 +508,11 @@ menu_reinstall() {
 # 是否把当前 SSH 来源加入防爆破白名单：必须由管理员确认（经代理/容器转入时加了等于放行所有人）
 ask_admin_ip() {
   [ "$F2B" = 1 ] || return 0
+  # 控制台执行：让管理员确认 SSH 入口是直连（否则 setup_fail2ban 会跳过）
+  if [ -z "${SSH_CONNECTION:-}" ]; then
+    if yn "当前不是经 SSH 执行。你的 SSH 公网入口是直连本机的吗？（经 frp/HAProxy/容器转发的选 n）" n; then F2B_DIRECT=1; fi
+    return 0
+  fi
   local ip; ip=$(ssh_admin_ips)
   [ -n "$ip" ] || return 0
   if ssh_via_local_proxy; then echo "（当前 SSH 经本机代理/容器转入，不建议加白名单）"; fi
