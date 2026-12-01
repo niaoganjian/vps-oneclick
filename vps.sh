@@ -288,7 +288,10 @@ f2b_disable_sshd() {
   # 不看服务当时是否在跑：停着时不写，下次启动又会按旧配置启用 sshd jail
   if command -v fail2ban-client >/dev/null; then
     printf '[sshd]\n# vps.sh：SSH 经本机代理/容器转入，本机按来源封禁会封掉整个入口，故关闭\nenabled = false\n' > $F2B_CONF
-    if systemctl is-active -q fail2ban; then systemctl restart fail2ban 2>/dev/null || true; sleep 3; fi
+    if systemctl is-active -q fail2ban; then
+      systemctl restart fail2ban 2>/dev/null || { echo "⚠ fail2ban 重启失败，确认不了 sshd 封禁已关闭"; F2B_FAIL=1; }
+      sleep 3
+    fi
   fi
   # 核实：离线解析合并后的最终配置（服务停着也能查；后加载的 jail.d/zz-*.local 等可能把 enabled 又改回 true），
   # 再看运行中的 jail 确实停了；任一不符或解析失败都算失败（F2B_FAIL=1 → 不报成功、菜单不默认重启）
@@ -298,8 +301,15 @@ f2b_disable_sshd() {
     echo "⚠ 无法解析 fail2ban 合并后的配置，确认不了 sshd 封禁已关闭，请手动处理"; F2B_FAIL=1
   elif grep -qF "['add', 'sshd'" <<<"$d"; then
     echo "⚠ 合并后的配置里 sshd jail 仍被启用（被更后加载的 /etc/fail2ban/jail.d/*.local 或 jail.local 覆盖），入口仍有被整体封死的风险，请手动处理"; F2B_FAIL=1
-  elif fail2ban-client status sshd >/dev/null 2>&1; then
+  # 服务在跑：控制端点必须能应答且 jail 列表里没有 sshd（查询失败 ≠ 已停）
+  elif systemctl is-active -q fail2ban && ! fail2ban-client status 2>/dev/null | grep -q "Jail list:"; then
+    echo "⚠ fail2ban 控制端点无应答，确认不了 sshd 封禁已停，请手动处理"; F2B_FAIL=1
+  elif fail2ban-client status 2>/dev/null | grep "Jail list:" | grep -qw sshd; then
     echo "⚠ sshd 封禁仍在运行，入口仍有被整体封死的风险，请手动处理"; F2B_FAIL=1
+  # 内核里不能残留 sshd 封禁集合（服务异常退出时规则可能留着，继续封整个入口）
+  elif nft list ruleset 2>/dev/null | grep -qE "addr6?-set-sshd"; then
+    echo "⚠ nftables 里仍有 sshd 封禁规则残留（f2b-table），请手动处理：nft delete table inet f2b-table"; F2B_FAIL=1
+  elif [ "${F2B_FAIL:-0}" = 1 ]; then :   # 重启失败已在上面报过
   else
     echo "  已关闭本机 sshd 封禁（jail.d/vps-oneclick.local 写入 enabled = false，已核实生效）"
   fi
@@ -383,6 +393,10 @@ EOF
   f2b_e2e "$ports" && rc=0 || rc=$?
   if [ $rc = 1 ]; then
     echo "⚠ 真实登录失败没有被正在运行的 sshd jail 计数（日志匹配或过滤规则被覆盖），真实爆破不会被封；请检查 /etc/fail2ban/ 下的覆盖配置"
+    F2B_FAIL=1; return 0
+  elif [ $rc != 0 ]; then
+    # 探测没跑成（如纯 IPv6 主机）：过滤规则是否真能识别失败未知，不能报「工作中」
+    echo "⚠ fail2ban 已启用，但真实登录失败能否被识别未验证（见上），请手动确认：fail2ban-client status sshd"
     F2B_FAIL=1; return 0
   fi
   # set -e 下函数返回非零会直接退出脚本，必须用 && || 接住返回码
@@ -573,10 +587,8 @@ menu_reinstall() {
 # 是否把当前 SSH 来源加入防爆破白名单：必须由管理员确认（经代理/容器转入时加了等于放行所有人）
 ask_admin_ip() {
   [ "$F2B" = 1 ] || return 0
-  # 每次都确认入口是否直连（经另一台机器的代理转发时脚本无法自动识别）；从外部 IP 正常登录时默认是
-  local d=n
-  [ -n "${SSH_CONNECTION:-}" ] && ! ssh_via_local_proxy && d=y
-  if yn "SSH 公网入口是直连本机的吗？（客户端直接连本机 IP；经 frp/HAProxy/容器/另一台机器转发的选 n）" $d; then
+  # 每次都确认入口是否直连：经另一台机器的代理（HAProxy 等）转发时脚本无法识别，所以默认 n，必须显式输入 y
+  if yn "SSH 公网入口是直连本机的吗？（客户端直接连本机 IP 才输 y；经 frp/HAProxy/容器/另一台机器转发的选 n）" n; then
     F2B_DIRECT=1
   else
     F2B=0; echo "已跳过 SSH 防爆破：经代理转发时请在代理那一层做限速/封禁"
