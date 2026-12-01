@@ -19,8 +19,12 @@ do_reinstall() {
     || curl -fsSLo reinstall.sh https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh
   log "即将重装为 Debian 13，整块硬盘数据会被清空。5 秒内 Ctrl+C 可取消"
   sleep 5
+  # reinstall.sh 不带 --username 会交互询问，一键场景默认 root
+  [[ " $* " == *" --username "* ]] || set -- --username root "$@"
   bash reinstall.sh debian 13 "$@"
-  log "按 reinstall.sh 提示重启；装好后重新下载本脚本执行：bash vps.sh init"
+  log "3 秒后重启开始重装；装好后重新下载本脚本执行：bash vps.sh init"
+  sleep 3
+  reboot
 }
 
 # 按 /proc/cpuinfo 判断 x86-64 psABI 等级（与 xanmod 官方 check_x86-64_psabi.sh 同一套标志）
