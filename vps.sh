@@ -167,7 +167,7 @@ ssh_via_local_proxy() {
 sshd_has_ipv4_listen() {
   local p
   for p in $(sshd_ports | tr , ' '); do
-    ss -Htln "sport = :$p" 2>/dev/null | awk '{a=$4; sub(/:[0-9]+$/,"",a); if (a=="0.0.0.0" || (a ~ /^[0-9.]+$/ && a !~ /^127\./)) f=1} END{exit !f}' && return 0
+    ss -Htln "sport = :$p" 2>/dev/null | awk '{a=$4; sub(/:[0-9]+$/,"",a); if (a=="0.0.0.0" || a=="*" || (a ~ /^[0-9.]+$/ && a !~ /^127\./)) f=1} END{exit !f}' && return 0
   done
   return 1
 }
@@ -295,9 +295,10 @@ setup_fail2ban() {
     echo "  已跳过 SSH 防爆破，请在能看到真实客户端 IP 的公网入口（代理那一层）做限速/封禁"
     # 已在跑的 sshd jail（本脚本之前启用的，或 Debian 默认 defaults-debian.conf 启用的）照样会把代理地址（=整个入口）封死：
     # 明确写 enabled = false 关掉它（只关 sshd，不动其他 jail），并核实确实停了
-    if command -v fail2ban-client >/dev/null && { [ -f $F2B_CONF ] || fail2ban-client status sshd >/dev/null 2>&1; }; then
+    # 不看服务当时是否在跑：停着时不写，下次启动又会按旧配置启用 sshd jail
+    if command -v fail2ban-client >/dev/null; then
       printf '[sshd]\n# vps.sh：SSH 经本机代理/容器转入，本机按来源封禁会封掉整个入口，故关闭\nenabled = false\n' > $F2B_CONF
-      systemctl restart fail2ban 2>/dev/null || true; sleep 3
+      if systemctl is-active -q fail2ban; then systemctl restart fail2ban 2>/dev/null || true; sleep 3; fi
       echo "  已关闭本机 sshd 封禁（jail.d/vps-oneclick.local 写入 enabled = false）"
     fi
     if fail2ban-client status sshd >/dev/null 2>&1; then
@@ -313,6 +314,8 @@ setup_fail2ban() {
 [sshd]
 enabled = true
 port = $ports
+# 显式 tcp：旧配置若残留 protocol = udp，生成的规则只拦 UDP，SSH 完全不受保护
+protocol = tcp
 backend = systemd
 banaction = nftables-multiport
 bantime = 1h
@@ -352,11 +355,11 @@ EOF
   esac
 }
 
-# sshd 是否在非回环 IPv6 上监听（[::] 或全局地址）
+# sshd 是否在非回环 IPv6 上监听（[::]、全局地址，或 ssh.socket 双栈通配 *:端口）
 sshd_listens_ipv6() {
   local p
   for p in $(sshd_ports | tr , ' '); do
-    ss -Htln "sport = :$p" 2>/dev/null | awk '{a=$4; sub(/:[0-9]+$/,"",a); if (a ~ /^\[/ && a != "[::1]") f=1} END{exit !f}' && return 0
+    ss -Htln "sport = :$p" 2>/dev/null | awk '{a=$4; sub(/:[0-9]+$/,"",a); if ((a ~ /^\[/ && a != "[::1]") || a=="*") f=1} END{exit !f}' && return 0
   done
   return 1
 }
@@ -367,12 +370,12 @@ f2b_selftest() {
   fail2ban-client set sshd banip "$t" >/dev/null 2>&1 || true
   for i in 1 2 3 4 5; do nft list ruleset 2>/dev/null | grep -qF "$t" && { in=1; break; }; sleep 1; done
   # 只认挂在 hook input 链上、引用该集合并按端口封禁的规则
-  rules=$(nft list ruleset 2>/dev/null | awk -v s="@$set" '/^[[:space:]]*chain /{hook=""} /hook input/{hook="input"} hook=="input" && index($0,s) && /dport/' || true)
+  rules=$(nft list ruleset 2>/dev/null | awk -v s="@$set" '/^[[:space:]]*chain /{hook=""} /hook input/{hook="input"} hook=="input" && index($0,s) && /tcp dport/' || true)
   fail2ban-client set sshd unbanip "$t" >/dev/null 2>&1 || true
   [ $in = 1 ] || { echo "⚠ 测试地址 $t 没能进入封禁集合 $set（nftables 规则没写进去，或该地址族未被封禁）"; return 1; }
-  for p in ${ports//,/ }; do grep -qE "dport (\{ )?([0-9]+, )*$p([,} ]|$)" <<<"$rules" || miss+=" $p"; done
+  for p in ${ports//,/ }; do grep -qE "tcp dport (\{ )?([0-9]+, )*$p([,} ]|$)" <<<"$rules" || miss+=" $p"; done
   [ -z "$miss" ] && return 0
-  echo "⚠ input 链上的封禁规则（$set）没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local / nftables-common.local 等配置覆盖了 port、挂链或地址族，请检查 /etc/fail2ban/）"
+  echo "⚠ input 链上的封禁规则（$set）没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local / nftables-common.local 等配置覆盖了 port、协议、挂链或地址族，请检查 /etc/fail2ban/）"
   return 2
 }
 
