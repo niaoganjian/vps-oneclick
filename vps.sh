@@ -209,13 +209,28 @@ EOF
   V6_DONE=1
 }
 
-# SSH 防爆破：fail2ban，封禁端口按 sshd 实际监听端口取（写死 22 会封错端口、等于没封）
-# Debian 13 精简版没有 auth.log，走 systemd 日志；用 nftables 封
+# sshd 实际监听的端口（不信 sshd -T：ssh.socket 激活或 ListenAddress 带端口时它会报错端口）
+sshd_ports() {
+  {
+    ss -Htlnp 2>/dev/null | awk '/"sshd"/{print $4}' | sed -E 's/.*:([0-9]+)$/\1/'
+    if systemctl is-active -q ssh.socket 2>/dev/null; then
+      systemctl show -p Listen --value ssh.socket 2>/dev/null | grep -oE '[0-9]+ \(Stream\)' | grep -oE '^[0-9]+'
+    fi
+  } | grep -E '^[0-9]+$' | sort -un | paste -sd, || true
+}
+# 当前正连着 SSH 的来源 IP（加白名单，防止同出口的其他程序输错密码把自己的会话一起封掉）
+ssh_admin_ips() {
+  ss -Htnp state established 2>/dev/null | grep -E '"sshd(-session)?"' | awk '{print $4}' |
+    sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/^\[(.*)\]:[0-9]+$/\1/; s/:[0-9]+$//' | sort -u | paste -sd' ' || true
+}
+
+# SSH 防爆破：fail2ban，10 分钟失败 5 次封 1 小时；Debian 13 精简版没有 auth.log，走 systemd 日志；用 nftables 封
 setup_fail2ban() {
-  local ports
-  ports=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | paste -sd,)
-  [ -n "$ports" ] || { echo "⚠ 读不到 sshd 端口（sshd -T 失败），跳过防爆破"; return; }
-  log "安装 fail2ban（SSH 端口 $ports：10 分钟内失败 5 次封 1 小时）"
+  local ports admin
+  ports=$(sshd_ports)
+  [ -n "$ports" ] || { echo "⚠ 识别不到 sshd 实际监听端口，为免封错端口，跳过防爆破"; F2B_FAIL=1; return 0; }
+  admin=$(ssh_admin_ips)
+  log "安装 fail2ban（SSH 端口 $ports；白名单：本机回环${admin:+ + 当前 SSH 来源 $admin}）"
   apt-get install -y fail2ban python3-systemd nftables
   cat > /etc/fail2ban/jail.d/99-vps-oneclick.conf <<EOF
 [DEFAULT]
@@ -225,35 +240,45 @@ banaction_allports = nftables-allports
 bantime = 1h
 findtime = 10m
 maxretry = 5
-ignoreip = 127.0.0.1/8 ::1
+# 当前管理员来源 IP 一并放行：nftables 封禁会连已建立的会话一起断
+ignoreip = 127.0.0.1/8 ::1 $admin
 
 [sshd]
 enabled = true
 port = $ports
-# OpenSSH 10（Debian 13）的登录失败由 sshd-session 进程记录，自带规则只匹配 _COMM=sshd → 一条都抓不到
-# 改为按 ssh 服务过滤；aggressive 才能匹配公钥认证失败（"Connection closed by authenticating user"）
+# OpenSSH 10（Debian 13）登录失败由 sshd-session 记录，自带规则只认 _COMM=sshd → 一条都抓不到
+# 按进程名匹配（不绑服务单元名，ssh.socket/自定义单元也能收到）；aggressive 才能匹配公钥认证失败
 filter = sshd[mode=aggressive]
-journalmatch = _SYSTEMD_UNIT=ssh.service
+journalmatch = _COMM=sshd + _COMM=sshd-session
 EOF
-  systemctl enable fail2ban >/dev/null 2>&1
-  systemctl restart fail2ban
+  systemctl enable fail2ban >/dev/null 2>&1 || true
+  systemctl restart fail2ban || true
   # 等它起来再确认 sshd 监狱真的在工作（配置错时服务会起不来或监狱不存在）
   local i; for i in 1 2 3 4 5 6 7 8 9 10; do fail2ban-client status sshd >/dev/null 2>&1 && break; sleep 1; done
   if fail2ban-client status sshd >/dev/null 2>&1; then log "fail2ban 已启用，sshd 监狱工作中"
-  else echo "⚠ fail2ban 未正常工作，请查看：journalctl -u fail2ban"; fi
+  else echo "⚠ fail2ban 未正常工作，请查看：journalctl -u fail2ban"; F2B_FAIL=1; fi
 }
 
 # 时钟：chrony 同步时间（会替换系统自带的 systemd-timesyncd），时区设为北京时间
 # SS2022 等协议对时间敏感，时间偏差大会连不上
 setup_clock() {
+  timedatectl set-timezone Asia/Shanghai || true
+  # timesyncd 配了自定义时间源（可能是只放行内网 NTP 的环境）：替换会丢源，保留不动
+  if grep -hsqE '^[[:space:]]*(NTP|FallbackNTP)[[:space:]]*=[[:space:]]*[^[:space:]]' \
+      /etc/systemd/timesyncd.conf /etc/systemd/timesyncd.conf.d/*.conf; then
+    log "timesyncd 配置了自定义时间源，保留它不替换；已设时区 Asia/Shanghai"; return 0
+  fi
   log "安装 chrony 并设置时区 Asia/Shanghai"
   apt-get install -y chrony
-  timedatectl set-timezone Asia/Shanghai
-  systemctl enable chrony >/dev/null 2>&1
-  systemctl restart chrony
-  # 最多等 30 秒同步上；同步不上只提示，不中止
+  systemctl enable chrony >/dev/null 2>&1 || true
+  systemctl restart chrony || true
+  # 最多等 30 秒；同步不上就换回 timesyncd，别让机器处于没人校时的状态
   if chronyc -n waitsync 6 0.5 0 5 >/dev/null 2>&1; then log "时间已同步：$(date '+%F %T %Z')"
-  else echo "⚠ 30 秒内未完成同步，稍后可用 chronyc tracking 查看"; fi
+  else
+    echo "⚠ chrony 30 秒内未同步，回退到 systemd-timesyncd"
+    apt-get install -y systemd-timesyncd && systemctl enable --now systemd-timesyncd || true
+    CLOCK_FAIL=1
+  fi
 }
 
 # 单独从菜单/命令行执行时也会跑 apt，同样要先过 IPv6 预检
@@ -284,6 +309,8 @@ do_init() {
     V6_LEFTOVER=1
   fi
   apt-get autoremove -y
+  [ "${F2B_FAIL:-0}" = 1 ] && echo "⚠ 防爆破未成功启用，见上方提示"
+  [ "${CLOCK_FAIL:-0}" = 1 ] && echo "⚠ chrony 未能同步，已回退 timesyncd，见上方提示"
   log "完成。重启后执行 bash vps.sh check 核对"
 }
 
@@ -381,12 +408,15 @@ do_check() {
     else echo "IPv6地址: 查询失败"; bad=1; fi
   fi
   if command -v fail2ban-client >/dev/null; then
-    v=$(fail2ban-client status sshd 2>/dev/null | awk -F: '/Currently banned/{gsub(/[ 	]/,"",$2); print "工作中，当前封禁 "$2" 个"}')
-    echo "防爆破:   ${v:-fail2ban 未正常工作}"
+    if v=$(fail2ban-client status sshd 2>/dev/null); then
+      echo "防爆破:   工作中，当前封禁 $(awk -F: '/Currently banned/{gsub(/[[:space:]]/,"",$2); print $2}' <<<"$v") 个"
+    else echo "防爆破:   fail2ban 未正常工作"; bad=1; fi
   else echo "防爆破:   未安装"; fi
   if command -v chronyc >/dev/null; then
-    v=$(chronyc -n tracking 2>/dev/null | awk -F': ' '/Leap status/{print $2}')
-    echo "时钟:     chrony $([ "$v" = Normal ] && echo 已同步 || echo "未同步(${v:-无响应})")，$(date '+%F %T %Z')"
+    if v=$(chronyc -n tracking 2>/dev/null); then
+      v=$(awk -F': ' '/Leap status/{print $2}' <<<"$v")
+      echo "时钟:     chrony $([ "$v" = Normal ] && echo 已同步 || echo "未同步($v)")，$(date '+%F %T %Z')"
+    else echo "时钟:     chrony 无响应，$(date '+%F %T %Z')"; bad=1; fi
   else echo "时钟:     $(timedatectl show -p NTPSynchronized --value 2>/dev/null | sed 's/yes/已同步/;s/no/未同步/')（未装 chrony），$(date '+%F %T %Z')"; fi
   [ $bad = 0 ] || { echo "有查询失败"; return 1; }
 }
