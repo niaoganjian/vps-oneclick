@@ -591,7 +591,7 @@ ask_admin_ip() {
   if yn "SSH 公网入口是直连本机的吗？（客户端直接连本机 IP 才输 y；经 frp/HAProxy/容器/另一台机器转发的选 n）" n; then
     F2B_DIRECT=1
   else
-    F2B=0; echo "已跳过 SSH 防爆破：经代理转发时请在代理那一层做限速/封禁"
+    F2B=0; echo "已跳过 SSH 防爆破：经代理转发时请在代理那一层做限速/封禁（若其实是直连，之后菜单选 4 并输入 y 再开）"
     f2b_disable_sshd   # 已在跑的旧 sshd jail 会把代理地址（=整个入口）封死，关掉它
     return 0
   fi
@@ -618,7 +618,8 @@ menu_init() {
   # 防爆破/时钟有失败：先处理再重启（尤其没有校时服务时），默认不重启
   [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || { d=n; echo "⚠ 有项目未成功（见上方提示），建议先处理再重启"; }
   read -rp "现在重启？(y/n) [$d]: " r </dev/tty || { echo; echo "初始化改动已保留，尚未重启；请手动 reboot"; exit 1; }
-  if [[ ${r:-$d} =~ ^[Yy] ]]; then reboot; fi
+  # reboot 只是发出请求、立刻返回：不 exit 的话会先打出下面的「未重启」
+  if [[ ${r:-$d} =~ ^[Yy] ]]; then echo "正在重启…"; reboot; exit 0; fi
   echo "未重启；新内核等改动要重启后才生效"
   [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || exit 1
 }
@@ -659,7 +660,7 @@ do_check() {
       elif [ -e "$f" ]; then bad=1; echo "读取失败: $f"   # 已消失的临时接口直接跳过
       fi
     done
-    echo "IPv6:     ${on:+未禁用的接口:$on}${on:-所有接口已禁用}"
+    if [ -n "$on" ]; then echo "IPv6:     未禁用的接口:$on"; else echo "IPv6:     所有接口已禁用"; fi
     if v=$(ip -6 addr show 2>/dev/null); then echo "IPv6地址: $(grep -c inet6 <<<"$v" || true) 个"
     else echo "IPv6地址: 查询失败"; bad=1; fi
   fi
