@@ -282,6 +282,9 @@ setup_clock() {
     else CLOCK_FAIL=1; CLOCK_NOSYNC=1; echo "⚠ 有自定义时间源配置，但没有任何校时服务在运行，也启动不了 timesyncd"; fi
     return 0
   fi
+  # 原来就装着 chrony（可能配了内网源）：同步慢只告警，绝不回退——装 timesyncd 会把它连配置一起卸掉
+  local had_chrony=0
+  dpkg-query -W -f='${Status}' chrony 2>/dev/null | grep -q "install ok installed" && had_chrony=1
   log "安装 chrony 并设置时区 Asia/Shanghai"
   # 安装 chrony 会顺带卸掉 timesyncd：中途失败也要把校时服务恢复回来
   if ! apt-get install -y chrony; then echo "⚠ chrony 安装失败"; clock_fallback; return 0; fi
@@ -289,6 +292,8 @@ setup_clock() {
   systemctl restart chrony || true
   # 最多等 30 秒；同步不上就换回 timesyncd，别让机器处于没人校时的状态
   if chronyc -n waitsync 6 0.5 0 5 >/dev/null 2>&1; then log "时间已同步：$(date '+%F %T %Z')"
+  elif [ $had_chrony = 1 ]; then
+    CLOCK_FAIL=1; echo "⚠ chrony 30 秒内未同步（chrony 是本机原有的，保留不动；稍后用 chronyc tracking 查看）"
   else echo "⚠ chrony 30 秒内未同步"; clock_fallback; fi
 }
 # 回退到 systemd-timesyncd，并确认它真的在运行
