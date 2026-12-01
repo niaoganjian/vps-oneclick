@@ -277,18 +277,21 @@ setup_clock() {
     log "timesyncd 配置了自定义时间源，保留它不替换；已设时区 Asia/Shanghai"; return 0
   fi
   log "安装 chrony 并设置时区 Asia/Shanghai"
-  apt-get install -y chrony
+  # 安装 chrony 会顺带卸掉 timesyncd：中途失败也要把校时服务恢复回来
+  if ! apt-get install -y chrony; then echo "⚠ chrony 安装失败"; clock_fallback; return 0; fi
   systemctl enable chrony >/dev/null 2>&1 || true
   systemctl restart chrony || true
   # 最多等 30 秒；同步不上就换回 timesyncd，别让机器处于没人校时的状态
   if chronyc -n waitsync 6 0.5 0 5 >/dev/null 2>&1; then log "时间已同步：$(date '+%F %T %Z')"
-  else
-    echo "⚠ chrony 30 秒内未同步，回退到 systemd-timesyncd"
-    CLOCK_FAIL=1
-    if apt-get install -y systemd-timesyncd && systemctl enable --now systemd-timesyncd && systemctl is-active -q systemd-timesyncd; then
-      echo "已回退到 systemd-timesyncd"
-    else echo "⚠ 回退 timesyncd 也失败了，当前没有校时服务，请手动处理"; fi
-  fi
+  else echo "⚠ chrony 30 秒内未同步"; clock_fallback; fi
+}
+# 回退到 systemd-timesyncd，并确认它真的在运行
+clock_fallback() {
+  CLOCK_FAIL=1
+  echo "回退到 systemd-timesyncd…"
+  if apt-get install -y systemd-timesyncd && systemctl enable --now systemd-timesyncd && systemctl is-active -q systemd-timesyncd; then
+    echo "已回退到 systemd-timesyncd"
+  else echo "⚠ 回退 timesyncd 也失败了，当前没有校时服务；请手动执行：apt-get install -y systemd-timesyncd"; fi
 }
 
 # 单独从菜单/命令行执行时也会跑 apt，同样要先过 IPv6 预检
@@ -428,12 +431,14 @@ do_check() {
   if command -v chronyc >/dev/null; then
     if v=$(chronyc -n tracking 2>/dev/null); then
       v=$(awk -F': ' '/Leap status/{print $2}' <<<"$v")
-      echo "时钟:     chrony $([ "$v" = Normal ] && echo 已同步 || echo "未同步($v)")，$(date '+%F %T %Z')"
+      if [ "$v" = Normal ]; then echo "时钟:     chrony 已同步，$(date '+%F %T %Z')"
+      else echo "时钟:     chrony 未同步($v)，$(date '+%F %T %Z')"; bad=1; fi
     else echo "时钟:     chrony 无响应，$(date '+%F %T %Z')"; bad=1; fi
   elif v=$(timedatectl show -p NTPSynchronized --value 2>/dev/null) && [ -n "$v" ]; then
-    echo "时钟:     $([ "$v" = yes ] && echo 已同步 || echo 未同步)（未装 chrony），$(date '+%F %T %Z')"
+    if [ "$v" = yes ]; then echo "时钟:     已同步（未装 chrony），$(date '+%F %T %Z')"
+    else echo "时钟:     未同步（未装 chrony），$(date '+%F %T %Z')"; bad=1; fi
   else echo "时钟:     查询失败（timedatectl 无响应），$(date '+%F %T %Z')"; bad=1; fi
-  [ $bad = 0 ] || { echo "有查询失败"; return 1; }
+  [ $bad = 0 ] || { echo "有检查项未通过"; return 1; }
 }
 
 case ${1:-} in
