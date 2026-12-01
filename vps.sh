@@ -29,8 +29,16 @@ check_pubkey() {
 do_reinstall() {
   local i a=("$@")
   for ((i = 0; i < ${#a[@]}; i++)); do
-    [ "${a[i]}" = --ssh-key ] && check_pubkey "${a[i+1]:-}"
+    case ${a[i]} in
+      --ssh-key) check_pubkey "${a[i+1]:-}" ;;
+      # 上游也认这些写法，但会绕过上面的校验，统一拒绝
+      --ssh-key=* | --public-key*) echo "请用 --ssh-key <公钥或文件> 这种写法，已取消"; exit 1 ;;
+    esac
   done
+  # 已有 UEFI 一次性启动目标（BootNext，如救援盘）时，上游 reset 会把它一并清掉 → 不碰，直接退出
+  if ls /sys/firmware/efi/efivars/BootNext-* >/dev/null 2>&1; then
+    echo "检测到已设置 UEFI BootNext（下次启动目标），为免误清，已取消；请先确认/清除它再重装"; exit 1
+  fi
   cd /root
   # 国外走 GitHub，失败再走国内镜像 cnb.cool
   curl -fsSLo reinstall.sh https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh \
@@ -121,6 +129,10 @@ disable_ipv6() {
   fi
   if [[ $cli == *:* && $cli != ::ffff:* ]]; then
     log "当前 SSH 经 IPv6($cli) 连入，禁用会立即断开，跳过；请改用 IPv4 登录后再执行"; return
+  fi
+  # sudo 等会清掉 SSH_CONNECTION：再看系统里所有已建立的 sshd 连接，有任何一条来自 IPv6 就不动
+  if ss -Htnp state established 2>/dev/null | grep sshd | awk '{print $4}' | grep -v '^\[::ffff:' | grep -q '^\['; then
+    log "检测到有 SSH 会话经 IPv6 连入，禁用会断开它，跳过；请全部改用 IPv4 登录后再执行"; return
   fi
   log "禁用 IPv6"
   # 先改网络文件（ifupdown 残留 inet6 段在禁用后会让 networking 报错），全部成功后再写 sysctl
@@ -245,7 +257,10 @@ do_check() {
   else
     # 全局开关为 1 时个别接口仍可能开着，逐接口看
     for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
-      [ "$(cat "$f" 2>/dev/null)" = 1 ] || on+=" $(basename "$(dirname "$f")")"
+      if v=$(cat "$f" 2>/dev/null); then
+        [ "$v" = 1 ] || on+=" $(basename "$(dirname "$f")")"
+      elif [ -e "$f" ]; then bad=1; echo "读取失败: $f"   # 已消失的临时接口直接跳过
+      fi
     done
     echo "IPv6:     ${on:+未禁用的接口:$on}${on:-所有接口已禁用}"
     if v=$(ip -6 addr show 2>/dev/null); then echo "IPv6地址: $(grep -c inet6 <<<"$v" || true) 个"
