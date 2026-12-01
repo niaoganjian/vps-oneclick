@@ -27,13 +27,18 @@ check_pubkey() {
 }
 
 do_reinstall() {
+  # 参数白名单：上游用 getopt，会把缩写（--ssh-k、--pub…）和 --x=值 展开成公钥等选项，绕过下面的校验
+  # 所以只放行完整的已知选项，其余一律拒绝
   local i a=("$@")
   for ((i = 0; i < ${#a[@]}; i++)); do
     case ${a[i]} in
       # 文件形式转成绝对路径：后面会 cd /root，相对路径会让上游读到另一份同名文件
-      --ssh-key) check_pubkey "${a[i+1]:-}"; [ -f "${a[i+1]}" ] && a[i+1]=$(realpath "${a[i+1]}") ;;
-      # 上游也认这些写法，但会绕过上面的校验，统一拒绝
-      --ssh-key=* | --public-key*) echo "请用 --ssh-key <公钥或文件> 这种写法，已取消"; exit 1 ;;
+      --ssh-key) check_pubkey "${a[i+1]:-}"; [ -f "${a[i+1]}" ] && a[i+1]=$(realpath "${a[i+1]}"); ((++i)) ;;
+      --password | --username | --ssh-port | --web-port | --hold | --frpc-config)
+        [ $((i + 1)) -lt ${#a[@]} ] || { echo "${a[i]} 缺少值，已取消"; exit 1; }
+        ((++i)) ;;   # 跳过它的值（值以 - 开头也不误判）
+      --no-cloud-kernel) ;;
+      *) echo "不支持的参数：${a[i]}（只接受完整写法：--password --ssh-key --ssh-port --username --web-port --hold --frpc-config --no-cloud-kernel），已取消"; exit 1 ;;
     esac
   done
   # 已有 UEFI 一次性启动目标（BootNext，如救援盘）时，上游 reset 会把它一并清掉 → 不碰，直接退出
@@ -127,6 +132,11 @@ V6CONF=/etc/sysctl.d/99-disable-ipv6.conf
 v6_unsafe() {
   local cli=${SSH_CONNECTION:-}; cli=${cli%% *}   # 控制台/sudo 清环境时为空
   if ! ip -4 route show default 2>/dev/null | grep -q .; then V6_WHY="没有 IPv4 默认路由"; return 0; fi
+  # IPv4 默认路由若走 IPv6 隧道（ip6tnl/ipip6），禁用 IPv6 会连 IPv4 一起断
+  local dev; dev=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  if [ -n "$dev" ] && ip -d link show dev "$dev" 2>/dev/null | grep -qE 'ip6tnl|ip6gre|ipip6|ip6ip6'; then
+    V6_WHY="IPv4 默认路由走的是 IPv6 隧道 $dev"; return 0
+  fi
   if [[ $cli == *:* && $cli != ::ffff:* ]]; then V6_WHY="当前 SSH 经 IPv6($cli) 连入"; return 0; fi
   # sudo 等会清掉 SSH_CONNECTION：再看所有已建立的 sshd 连接，有一条来自 IPv6 就算不安全
   if ss -Htnp state established 2>/dev/null | grep sshd | awk '{print $4}' | grep -v '^\[::ffff:' | grep -q '^\['; then
