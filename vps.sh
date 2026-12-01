@@ -47,7 +47,14 @@ do_reinstall() {
     echo "检测到已设置 UEFI BootNext（下次启动目标），为免误清，已取消；请先确认/清除它再重装"; exit 1
   fi
   # BIOS + GRUB：grub-reboot 预约的一次性启动项同样会被上游 reset 清掉
-  if { grub-editenv list 2>/dev/null; grub2-editenv list 2>/dev/null; } | grep -q '^next_entry=.'; then
+  # 用系统上实际存在的那个命令读（Debian 只有 grub-editenv；两个一起跑会因另一个不存在而在 pipefail 下判失败）
+  local ge env
+  ge=$(command -v grub-editenv || command -v grub2-editenv || true)
+  # 有 grubenv 才需要读；读不出来（有文件却读失败）时不冒险，直接取消
+  if [ -n "$ge" ] && { [ -f /boot/grub/grubenv ] || [ -f /boot/grub2/grubenv ]; }; then
+    env=$("$ge" list 2>/dev/null) || { echo "读取 GRUB 环境块失败，为免误清一次性启动项，已取消"; exit 1; }
+  fi
+  if grep -q '^next_entry=.' <<<"${env:-}"; then
     echo "检测到 GRUB 已预约一次性启动项（grub-reboot 的 next_entry），为免误清，已取消；请先确认/清除它再重装"; exit 1
   fi
   cd /root
@@ -218,10 +225,11 @@ sshd_ports() {
     fi
   } | grep -E '^[0-9]+$' | sort -un | paste -sd, || true
 }
-# 当前正连着 SSH 的来源 IP（加白名单，防止同出口的其他程序输错密码把自己的会话一起封掉）
+# 运行本脚本的 SSH 会话来源 IP（能执行脚本 = 已认证），加白名单，防止同出口误触发把自己的会话一起封掉
+# 只信 SSH_CONNECTION；不扫 ss，那里会混进尚未认证的连接
 ssh_admin_ips() {
-  ss -Htnp state established 2>/dev/null | grep -E '"sshd(-session)?"' | awk '{print $4}' |
-    sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/^\[(.*)\]:[0-9]+$/\1/; s/:[0-9]+$//' | sort -u | paste -sd' ' || true
+  local ip=${SSH_CONNECTION:-}; ip=${ip%% *}; ip=${ip#::ffff:}
+  if [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || ( $ip == *:* && $ip =~ ^[0-9A-Fa-f:]+$ ) ]]; then echo "$ip"; fi
 }
 
 # SSH 防爆破：fail2ban，10 分钟失败 5 次封 1 小时；Debian 13 精简版没有 auth.log，走 systemd 日志；用 nftables 封
@@ -276,13 +284,18 @@ setup_clock() {
   if chronyc -n waitsync 6 0.5 0 5 >/dev/null 2>&1; then log "时间已同步：$(date '+%F %T %Z')"
   else
     echo "⚠ chrony 30 秒内未同步，回退到 systemd-timesyncd"
-    apt-get install -y systemd-timesyncd && systemctl enable --now systemd-timesyncd || true
     CLOCK_FAIL=1
+    if apt-get install -y systemd-timesyncd && systemctl enable --now systemd-timesyncd && systemctl is-active -q systemd-timesyncd; then
+      echo "已回退到 systemd-timesyncd"
+    else echo "⚠ 回退 timesyncd 也失败了，当前没有校时服务，请手动处理"; fi
   fi
 }
 
 # 单独从菜单/命令行执行时也会跑 apt，同样要先过 IPv6 预检
-run_alone() { export DEBIAN_FRONTEND=noninteractive; v6_preflight; apt-get update; "$1"; }
+run_alone() {
+  export DEBIAN_FRONTEND=noninteractive; v6_preflight; apt-get update; "$1"
+  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || exit 1
+}
 
 # 各项开关默认全开；菜单里可逐项关掉
 # 禁用 IPv6 默认关：只有公网 IPv6、IPv4 是私网的机器禁用后会远程失联，必须由操作者确认后显式开启
@@ -417,13 +430,15 @@ do_check() {
       v=$(awk -F': ' '/Leap status/{print $2}' <<<"$v")
       echo "时钟:     chrony $([ "$v" = Normal ] && echo 已同步 || echo "未同步($v)")，$(date '+%F %T %Z')"
     else echo "时钟:     chrony 无响应，$(date '+%F %T %Z')"; bad=1; fi
-  else echo "时钟:     $(timedatectl show -p NTPSynchronized --value 2>/dev/null | sed 's/yes/已同步/;s/no/未同步/')（未装 chrony），$(date '+%F %T %Z')"; fi
+  elif v=$(timedatectl show -p NTPSynchronized --value 2>/dev/null) && [ -n "$v" ]; then
+    echo "时钟:     $([ "$v" = yes ] && echo 已同步 || echo 未同步)（未装 chrony），$(date '+%F %T %Z')"
+  else echo "时钟:     查询失败（timedatectl 无响应），$(date '+%F %T %Z')"; bad=1; fi
   [ $bad = 0 ] || { echo "有查询失败"; return 1; }
 }
 
 case ${1:-} in
   reinstall) shift; do_reinstall "$@" ;;
-  init) [ "${2:-}" = --disable-ipv6 ] && NOV6=1; do_init ;;
+  init) [ "${2:-}" = --disable-ipv6 ] && NOV6=1; do_init; [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || exit 1 ;;
   check) do_check ;;
   fail2ban) run_alone setup_fail2ban ;;
   clock) run_alone setup_clock ;;
