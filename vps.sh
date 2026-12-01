@@ -291,7 +291,7 @@ clock_fallback() {
   echo "回退到 systemd-timesyncd…"
   if apt-get install -y systemd-timesyncd && systemctl enable --now systemd-timesyncd && systemctl is-active -q systemd-timesyncd; then
     echo "已回退到 systemd-timesyncd"
-  else echo "⚠ 回退 timesyncd 也失败了，当前没有校时服务；请手动执行：apt-get install -y systemd-timesyncd"; fi
+  else CLOCK_NOSYNC=1; echo "⚠ 回退 timesyncd 也失败了，当前没有校时服务；请手动执行：apt-get install -y systemd-timesyncd"; fi
 }
 
 # 单独从菜单/命令行执行时也会跑 apt，同样要先过 IPv6 预检
@@ -326,7 +326,8 @@ do_init() {
   fi
   apt-get autoremove -y
   [ "${F2B_FAIL:-0}" = 1 ] && echo "⚠ 防爆破未成功启用，见上方提示"
-  [ "${CLOCK_FAIL:-0}" = 1 ] && echo "⚠ chrony 未能同步，已回退 timesyncd，见上方提示"
+  if [ "${CLOCK_NOSYNC:-0}" = 1 ]; then echo "⚠ 时钟：chrony 失败且回退 timesyncd 也失败，当前没有校时服务，见上方提示"
+  elif [ "${CLOCK_FAIL:-0}" = 1 ]; then echo "⚠ 时钟：chrony 失败，已回退到 systemd-timesyncd"; fi
   log "完成。重启后执行 bash vps.sh check 核对"
 }
 
@@ -379,9 +380,12 @@ menu_init() {
   # 有遗留的禁用 IPv6 配置时，重启会让它生效（仅 IPv6 公网入口的机器会失联）→ 默认不重启
   local r d=y
   [ "${V6_LEFTOVER:-0}" = 1 ] && { d=n; echo "⚠ 有遗留的禁用 IPv6 配置，重启后 IPv6 会被禁用；确认无影响再重启，否则先删掉 $V6CONF"; }
+  # 防爆破/时钟有失败：先处理再重启（尤其没有校时服务时），默认不重启
+  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || { d=n; echo "⚠ 有项目未成功（见上方提示），建议先处理再重启"; }
   read -rp "现在重启？(y/n) [$d]: " r </dev/tty || { echo; echo "初始化改动已保留，尚未重启；请手动 reboot"; exit 1; }
   if [[ ${r:-$d} =~ ^[Yy] ]]; then reboot; fi
   echo "未重启；新内核等改动要重启后才生效"
+  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || exit 1
 }
 
 menu() {
