@@ -123,19 +123,40 @@ EOF
 }
 
 V6CONF=/etc/sysctl.d/99-disable-ipv6.conf
-disable_ipv6() {
-  # 没有 IPv4 出口、或当前 SSH 是经 IPv6 连进来的：禁用会把自己锁在外面，跳过
-  local cli=${SSH_CONNECTION:-}; cli=${cli%% *}   # 控制台/sudo 清环境时为空，按非 IPv6 处理
-  if ! ip -4 route show default 2>/dev/null | grep -q .; then
-    log "没有 IPv4 默认路由，禁用 IPv6 会失联，跳过"; return
-  fi
-  if [[ $cli == *:* && $cli != ::ffff:* ]]; then
-    log "当前 SSH 经 IPv6($cli) 连入，禁用会立即断开，跳过；请改用 IPv4 登录后再执行"; return
-  fi
-  # sudo 等会清掉 SSH_CONNECTION：再看系统里所有已建立的 sshd 连接，有任何一条来自 IPv6 就不动
+# 禁用 IPv6 是否会把自己锁在外面：是则返回 0，并把原因放进 V6_WHY
+v6_unsafe() {
+  local cli=${SSH_CONNECTION:-}; cli=${cli%% *}   # 控制台/sudo 清环境时为空
+  if ! ip -4 route show default 2>/dev/null | grep -q .; then V6_WHY="没有 IPv4 默认路由"; return 0; fi
+  if [[ $cli == *:* && $cli != ::ffff:* ]]; then V6_WHY="当前 SSH 经 IPv6($cli) 连入"; return 0; fi
+  # sudo 等会清掉 SSH_CONNECTION：再看所有已建立的 sshd 连接，有一条来自 IPv6 就算不安全
   if ss -Htnp state established 2>/dev/null | grep sshd | awk '{print $4}' | grep -v '^\[::ffff:' | grep -q '^\['; then
-    log "检测到有 SSH 会话经 IPv6 连入，禁用会断开它，跳过；请全部改用 IPv4 登录后再执行"; return
+    V6_WHY="有 SSH 会话经 IPv6 连入"; return 0
   fi
+  return 1
+}
+# 是否还有任何接口开着 IPv6（只看全局 all 会漏掉单独开着的网卡）
+v6_any_on() {
+  local f
+  for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+    case $f in */conf/default/*) continue ;; esac
+    [ "$(cat "$f" 2>/dev/null)" = 0 ] && return 0
+  done
+  return 1
+}
+# 必须在任何 apt 操作之前执行：apt 升级 systemd/linux-sysctl-defaults 等包时会重载 sysctl.d，
+# 遗留的禁用配置会被提前应用
+v6_preflight() {
+  if [ "$NOV6" = 1 ] && v6_unsafe; then
+    log "$V6_WHY，禁用 IPv6 会失联，本轮改为不禁用"; NOV6=0
+  fi
+  if [ -f "$V6CONF" ] && [ "$NOV6" != 1 ] && v6_any_on; then
+    echo "⚠ 发现遗留的 $V6CONF，但仍有网卡开着 IPv6，本轮又不禁用（${V6_WHY:-未选择禁用}）。"
+    echo "  软件包升级可能重载它把 IPv6 关掉。不想禁用请先 rm $V6CONF；想禁用请改用 IPv4 登录后选 y / --disable-ipv6。已中止，未做改动。"
+    exit 1
+  fi
+}
+disable_ipv6() {
+  if v6_unsafe; then log "$V6_WHY，禁用 IPv6 会失联，跳过"; return; fi
   log "禁用 IPv6"
   # 先改网络文件（ifupdown 残留 inet6 段在禁用后会让 networking 报错），全部成功后再写 sysctl
   # 备份放 /root：放进 interfaces.d 会被 source 进去；备份失败即中止
@@ -167,12 +188,7 @@ UPG=1 TOOLS=1 KERNEL=1 BBR=1 NOV6=0
 do_init() {
   export DEBIAN_FRONTEND=noninteractive
   local o=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
-  # 遗留的禁用配置 + 本轮不禁用 + 当前 IPv6 开着：apt 升级 systemd 等包时会重载 sysctl.d，提前把 IPv6 关掉 → 先停
-  if [ -f "$V6CONF" ] && [ $NOV6 != 1 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = 0 ]; then
-    echo "⚠ 发现遗留的 $V6CONF，但当前 IPv6 是开着的、本轮也没选禁用。"
-    echo "  软件包升级可能重载它把 IPv6 关掉。不想禁用请先 rm $V6CONF；想禁用请在菜单选 y 或用 --disable-ipv6。已中止，未做改动。"
-    exit 1
-  fi
+  v6_preflight   # 必须在任何 apt 操作之前
   apt-get update
   if [ $UPG = 1 ]; then log "更新系统"; apt-get "${o[@]}" full-upgrade -y; fi
   if [ $TOOLS = 1 ]; then
