@@ -157,6 +157,9 @@ ssh_via_local_proxy() {
       awk '{a=$4; if (a ~ /^\[/) {sub(/^\[/,"",a); sub(/\]:[0-9]+$/,"",a); sub(/^::ffff:/,"",a)} else sub(/:[0-9]+$/,"",a); print a}' | sort -u); do
     [[ $peer == 127.* || $peer == ::1 ]] && return 0
     grep -qxF "$peer" <<<"$me" && return 0
+    # 来源在本机桥接网卡（docker0/br-* 等容器网络）后面 = 容器里的代理转进来的
+    local dev; dev=$(ip route get "$peer" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    [ -n "$dev" ] && ip -d link show dev "$dev" 2>/dev/null | grep -qE '(^| )bridge( |$)' && return 0
   done
   return 1
 }
@@ -170,6 +173,11 @@ sshd_has_ipv4_listen() {
 }
 v6_unsafe() {
   local cli=${SSH_CONNECTION:-}; cli=${cli%% *}   # 控制台/sudo 清环境时为空
+  # 唯一可靠的证据：本次就是经 IPv4 SSH 登录进来的。控制台/无 SSH 会话时无法证明 IPv4 入口可用 → 不禁用
+  cli=${cli#::ffff:}
+  if ! [[ $cli =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    V6_WHY="当前不是经 IPv4 SSH 登录执行的（控制台/IPv6/sudo 清了环境），无法证明 IPv4 管理入口可用；请从 IPv4 SSH 登录后用 root 直接执行"; return 0
+  fi
   if ! ip -4 route show default 2>/dev/null | grep -q .; then V6_WHY="没有 IPv4 默认路由"; return 0; fi
   if ! sshd_has_ipv4_listen; then V6_WHY="sshd 没有 IPv4 监听（只监听 IPv6 或识别不到）"; return 0; fi
   # IPv4 默认路由、或任一 SSH 会话的回程，若走隧道类接口（底层可能是 IPv6，证明不了独立），禁用会连 IPv4 一起断
@@ -275,8 +283,8 @@ setup_fail2ban() {
   local ports admin
   ports=$(sshd_ports)
   [ -n "$ports" ] || { echo "⚠ 识别不到 sshd 实际监听端口，为免封错端口，跳过防爆破"; F2B_FAIL=1; return 0; }
-  admin=$(ssh_admin_ips)
-  log "安装 fail2ban（SSH 端口 $ports；白名单：本机回环${admin:+ + 当前 SSH 来源 $admin}）"
+  admin=${F2B_ADMIN:-}   # 只放行管理员明确确认过的地址（菜单里询问；命令行可用 F2B_ADMIN=IP）
+  log "安装 fail2ban（SSH 端口 $ports；白名单：本机回环${admin:+ + 已确认的管理来源 $admin}）"
   apt-get install -y fail2ban python3-systemd nftables
   # 全部只写在 [sshd] 里：写进 [DEFAULT] 会改掉本机其他 jail（如 nginx 读日志文件的）的后端，让它们静默失效
   cat > /etc/fail2ban/jail.d/99-vps-oneclick.conf <<EOF
@@ -311,7 +319,15 @@ EOF
   fail2ban-client set sshd banip $t >/dev/null 2>&1 || true
   for i in 1 2 3 4 5; do nft list ruleset 2>/dev/null | grep -qF "$t" && { ok=1; break; }; sleep 1; done
   fail2ban-client set sshd unbanip $t >/dev/null 2>&1 || true
+  # 还要核对：引用 sshd 封禁集合的规则覆盖了 sshd 实际监听的每个端口（旧 jail.local 写死 port 会覆盖本配置）
+  if [ $ok = 1 ]; then
+    local rules p miss=""
+    rules=$(nft list ruleset 2>/dev/null | grep -E 'addr-set-sshd' | grep -E 'dport' || true)
+    for p in ${ports//,/ }; do grep -qE "dport (\{ )?([0-9]+, )*$p([,} ]|$)" <<<"$rules" || miss+=" $p"; done
+    [ -z "$miss" ] || { ok=2; echo "⚠ 封禁规则没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local 等配置覆盖了 port，请检查 /etc/fail2ban/）"; }
+  fi
   if [ $ok = 1 ]; then log "fail2ban 已启用，sshd 监狱工作中（封禁自检通过）"
+  elif [ $ok = 2 ]; then F2B_FAIL=1   # 原因上面已说明：端口没覆盖
   else echo "⚠ fail2ban 运行中但封禁自检失败：nftables 规则没写进去，实际封不了；请查看 journalctl -u fail2ban"; F2B_FAIL=1; fi
 }
 
@@ -430,12 +446,21 @@ menu_reinstall() {
   NO_COUNTDOWN=1 do_reinstall "${args[@]}"
 }
 
+# 是否把当前 SSH 来源加入防爆破白名单：必须由管理员确认（经代理/容器转入时加了等于放行所有人）
+ask_admin_ip() {
+  [ "$F2B" = 1 ] || return 0
+  local ip; ip=$(ssh_admin_ips)
+  [ -n "$ip" ] || return 0
+  if ssh_via_local_proxy; then echo "（当前 SSH 经本机代理/容器转入，不建议加白名单）"; fi
+  if yn "把当前 SSH 来源 $ip 加入防爆破白名单？（确认这是你独立的管理出口才选 y）" n; then F2B_ADMIN=$ip; fi
+}
 menu_init() {
   yn "更新系统 (full-upgrade)" || UPG=0
   yn "安装常用工具 (curl vim htop unzip jq dig iperf3 mtr)" || TOOLS=0
   yn "安装 XanMod 内核 (自动识别 v1/v2/v3)" || KERNEL=0
   yn "开启 BBR + fq" || BBR=0
   yn "SSH 防爆破 (fail2ban)" || F2B=0
+  ask_admin_ip
   yn "时钟同步 (chrony + 北京时区)" || CLOCK=0
   if yn "禁用 IPv6（确认本机有公网 IPv4 再选 y）" n; then NOV6=1; fi
   do_init
@@ -463,7 +488,7 @@ menu() {
     1) menu_reinstall ;;
     2) menu_init ;;
     3) do_check ;;
-    4) run_alone setup_fail2ban ;;
+    4) F2B=1; ask_admin_ip; run_alone setup_fail2ban ;;
     5) run_alone setup_clock ;;
     *) exit 0 ;;
   esac
