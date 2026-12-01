@@ -45,6 +45,10 @@ do_reinstall() {
   if ls /sys/firmware/efi/efivars/BootNext-* >/dev/null 2>&1; then
     echo "检测到已设置 UEFI BootNext（下次启动目标），为免误清，已取消；请先确认/清除它再重装"; exit 1
   fi
+  # BIOS + GRUB：grub-reboot 预约的一次性启动项同样会被上游 reset 清掉
+  if grub-editenv list 2>/dev/null | grep -q '^next_entry=.'; then
+    echo "检测到 GRUB 已预约一次性启动项（grub-reboot 的 next_entry），为免误清，已取消；请先确认/清除它再重装"; exit 1
+  fi
   cd /root
   # 国外走 GitHub，失败再走国内镜像 cnb.cool
   curl -fsSLo reinstall.sh https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh \
@@ -132,11 +136,18 @@ V6CONF=/etc/sysctl.d/99-disable-ipv6.conf
 v6_unsafe() {
   local cli=${SSH_CONNECTION:-}; cli=${cli%% *}   # 控制台/sudo 清环境时为空
   if ! ip -4 route show default 2>/dev/null | grep -q .; then V6_WHY="没有 IPv4 默认路由"; return 0; fi
-  # IPv4 默认路由若走 IPv6 隧道（ip6tnl/ipip6），禁用 IPv6 会连 IPv4 一起断
-  local dev; dev=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-  if [ -n "$dev" ] && ip -d link show dev "$dev" 2>/dev/null | grep -qE 'ip6tnl|ip6gre|ipip6|ip6ip6'; then
-    V6_WHY="IPv4 默认路由走的是 IPv6 隧道 $dev"; return 0
+  # IPv4 默认路由、或任一 SSH 会话的回程，若走隧道类接口（底层可能是 IPv6，证明不了独立），禁用会连 IPv4 一起断
+  local dev peer TUN='wireguard|ip6tnl|ip6gre|ipip6|ip6ip6|gre6|vxlan|geneve|tun |tap '
+  dev=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  if [ -n "$dev" ] && ip -d link show dev "$dev" 2>/dev/null | grep -qE "$TUN"; then
+    V6_WHY="IPv4 默认路由走的是隧道接口 $dev"; return 0
   fi
+  for peer in $(ss -Htnp state established 2>/dev/null | grep sshd | awk '{print $4}' | sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/:[0-9]+$//' | grep -E '^[0-9.]+$' | sort -u); do
+    dev=$(ip -4 route get "$peer" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    if [ -n "$dev" ] && ip -d link show dev "$dev" 2>/dev/null | grep -qE "$TUN"; then
+      V6_WHY="SSH 会话($peer) 经隧道接口 $dev 连入"; return 0
+    fi
+  done
   if [[ $cli == *:* && $cli != ::ffff:* ]]; then V6_WHY="当前 SSH 经 IPv6($cli) 连入"; return 0; fi
   # sudo 等会清掉 SSH_CONNECTION：再看所有已建立的 sshd 连接，有一条来自 IPv6 就算不安全
   if ss -Htnp state established 2>/dev/null | grep sshd | awk '{print $4}' | grep -v '^\[::ffff:' | grep -q '^\['; then
