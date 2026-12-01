@@ -309,10 +309,10 @@ setup_fail2ban() {
     fi
     F2B_FAIL=1; return 0
   fi
-  # 不是经 SSH 执行（控制台）时，看不到任何会话，判断不了 SSH 入口是否经代理/容器转入：
-  # 除非管理员明确确认是直连（菜单询问 / 命令行 F2B_DIRECT=1），否则不启用按来源封禁
-  if [ -z "${SSH_CONNECTION:-}" ] && [ "${F2B_DIRECT:-0}" != 1 ]; then
-    echo "⚠ 当前不是经 SSH 执行，无法判断 SSH 公网入口是直连还是经代理/容器转入；为免把整个入口封死，跳过防爆破"
+  # 经另一台机器上的代理（HAProxy 等）转发时，sshd 看到的是代理机地址，脚本无从自动识别：
+  # 必须由管理员确认「客户端直连本机，sshd 能看到各自的真实来源」才启用按来源封禁
+  if [ "${F2B_DIRECT:-0}" != 1 ]; then
+    echo "⚠ 未确认 SSH 公网入口是直连本机（可能经 frp/HAProxy/容器/另一台机器转发，sshd 只看到代理地址），为免把整个入口封死，跳过防爆破"
     echo "  确认是直连时：在菜单里选「是」，或执行 F2B_DIRECT=1 bash vps.sh fail2ban"
     F2B_FAIL=1; return 0
   fi
@@ -351,7 +351,14 @@ EOF
   fi
   # 自检：用保留测试地址真封一次，确认测试地址进了集合、且 input 链上有引用该集合并覆盖每个 SSH 端口的规则
   # （宿主机禁止改 nftables、旧 jail.local 改了 port、nftables-common.local 把链挂到 forward 时，jail 都显示"正常"却封不住）
-  local rc
+  local rc jm
+  # 手工 banip 绕过了日志识别：再核对 jail 实际生效的日志匹配能收到 sshd-session 的失败记录
+  jm=$(fail2ban-client get sshd journalmatch 2>/dev/null | sed 's/^Current match filter: *//' | tr '
+' ' ' || true)
+  if ! grep -qE '_COMM=sshd-session|_SYSTEMD_UNIT=ssh\.service' <<<"$jm"; then
+    echo "⚠ sshd jail 实际生效的日志匹配（${jm:-读不到}）收不到 OpenSSH 10 的 sshd-session 失败记录，真实爆破不会被计数；请检查 /etc/fail2ban/ 下的覆盖配置"
+    F2B_FAIL=1; return 0
+  fi
   # set -e 下函数返回非零会直接退出脚本，必须用 && || 接住返回码
   f2b_selftest 192.0.2.123 addr-set-sshd "$ports" && rc=0 || rc=$?
   # sshd 开着 IPv6 且系统没禁 IPv6：IPv6 也要单独测（table_family=ip 等配置会让 IPv6 完全没封）
@@ -381,12 +388,15 @@ f2b_selftest() {
   fail2ban-client set sshd banip "$t" >/dev/null 2>&1 || true
   for i in 1 2 3 4 5; do nft list ruleset 2>/dev/null | grep -qF "$t" && { in=1; break; }; sleep 1; done
   # 只认挂在 hook input 链上、引用该集合并按端口封禁的规则
-  rules=$(nft list ruleset 2>/dev/null | awk -v s="@$set" '/^[[:space:]]*chain /{hook=""} /hook input/{hook="input"} hook=="input" && index($0,s) && /tcp dport/ && /(reject|drop)/' || true)
+  # 只认 fail2ban 自己的独立基链（table f2b-table / chain f2b-chain，hook input）：
+  # 追加到站点已有 input 链末尾时，前面的 SSH 放行规则会先 accept，封禁规则根本走不到
+  rules=$(nft list ruleset 2>/dev/null | awk -v s="@$set" '/^table /{tbl=$3} /^[[:space:]]*chain /{chn=$2; hook=""} /hook input/{hook="input"}
+      tbl=="f2b-table" && chn=="f2b-chain" && hook=="input" && index($0,s) && /tcp dport/ && /(reject|drop)/' || true)
   fail2ban-client set sshd unbanip "$t" >/dev/null 2>&1 || true
   [ $in = 1 ] || { echo "⚠ 测试地址 $t 没能进入封禁集合 $set（nftables 规则没写进去，或该地址族未被封禁）"; return 1; }
   for p in ${ports//,/ }; do grep -qE "tcp dport (\{ )?([0-9]+, )*$p([,} ]|$)" <<<"$rules" || miss+=" $p"; done
   [ -z "$miss" ] && return 0
-  echo "⚠ input 链上会拒绝/丢弃的封禁规则（$set）没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local / nftables-common.local 等配置覆盖了 port、协议、挂链或地址族，请检查 /etc/fail2ban/）"
+  echo "⚠ input 链上会拒绝/丢弃的封禁规则（$set）没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local / nftables-common.local 等配置覆盖了 port、协议、挂链/链名或地址族，请检查 /etc/fail2ban/）"
   return 2
 }
 
@@ -508,11 +518,15 @@ menu_reinstall() {
 # 是否把当前 SSH 来源加入防爆破白名单：必须由管理员确认（经代理/容器转入时加了等于放行所有人）
 ask_admin_ip() {
   [ "$F2B" = 1 ] || return 0
-  # 控制台执行：让管理员确认 SSH 入口是直连（否则 setup_fail2ban 会跳过）
-  if [ -z "${SSH_CONNECTION:-}" ]; then
-    if yn "当前不是经 SSH 执行。你的 SSH 公网入口是直连本机的吗？（经 frp/HAProxy/容器转发的选 n）" n; then F2B_DIRECT=1; fi
-    return 0
+  # 每次都确认入口是否直连（经另一台机器的代理转发时脚本无法自动识别）；从外部 IP 正常登录时默认是
+  local d=n
+  [ -n "${SSH_CONNECTION:-}" ] && ! ssh_via_local_proxy && d=y
+  if yn "SSH 公网入口是直连本机的吗？（客户端直接连本机 IP；经 frp/HAProxy/容器/另一台机器转发的选 n）" $d; then
+    F2B_DIRECT=1
+  else
+    F2B=0; echo "已跳过 SSH 防爆破：经代理转发时请在代理那一层做限速/封禁"; return 0
   fi
+  [ -n "${SSH_CONNECTION:-}" ] || return 0
   local ip; ip=$(ssh_admin_ips)
   [ -n "$ip" ] || return 0
   if ssh_via_local_proxy; then echo "（当前 SSH 经本机代理/容器转入，不建议加白名单）"; fi
@@ -552,7 +566,7 @@ menu() {
     1) menu_reinstall ;;
     2) menu_init ;;
     3) do_check ;;
-    4) F2B=1; ask_admin_ip; run_alone setup_fail2ban ;;
+    4) F2B=1; ask_admin_ip; if [ "$F2B" = 1 ]; then run_alone setup_fail2ban; fi ;;
     5) run_alone setup_clock ;;
     *) exit 0 ;;
   esac
@@ -599,7 +613,9 @@ do_check() {
 
 case ${1:-} in
   reinstall) shift; do_reinstall "$@" ;;
-  init) [ "${2:-}" = --disable-ipv6 ] && NOV6=1; do_init; [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || exit 1 ;;
+  init) [ "${2:-}" = --disable-ipv6 ] && NOV6=1
+        [ "${F2B_DIRECT:-0}" = 1 ] || { F2B=0; echo "提示：命令行 init 未加 F2B_DIRECT=1（确认 SSH 入口直连），本次不装防爆破"; }
+        do_init; [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || exit 1 ;;
   check) do_check ;;
   fail2ban) run_alone setup_fail2ban ;;
   clock) run_alone setup_clock ;;
