@@ -35,7 +35,16 @@ do_reinstall() {
     case ${a[i]} in
       # 文件形式转成绝对路径：后面会 cd /root，相对路径会让上游读到另一份同名文件
       --ssh-key) check_pubkey "${a[i+1]:-}"; [ -f "${a[i+1]}" ] && a[i+1]=$(realpath "${a[i+1]}"); ((++i)) ;;
-      --password | --username | --ssh-port | --web-port | --hold | --frpc-config)
+      --frpc-config)
+        [ $((i + 1)) -lt ${#a[@]} ] || { echo "${a[i]} 缺少值，已取消"; exit 1; }
+        # 本地文件转绝对路径（后面 cd /root，相对路径会读到 /root 下同名旧配置）；URL 原样交给上游
+        case ${a[i+1]} in
+          http://* | https://*) ;;
+          *) [ -r "${a[i+1]}" ] || { echo "frpc 配置文件 ${a[i+1]} 不存在或不可读，已取消"; exit 1; }
+             a[i+1]=$(realpath "${a[i+1]}") ;;
+        esac
+        ((++i)) ;;
+      --password | --username | --ssh-port | --web-port | --hold)
         [ $((i + 1)) -lt ${#a[@]} ] || { echo "${a[i]} 缺少值，已取消"; exit 1; }
         ((++i)) ;;   # 跳过它的值（值以 - 开头也不误判）
       --no-cloud-kernel) ;;
@@ -355,10 +364,18 @@ EOF
   # 手工 banip 绕过了日志识别：再核对 jail 实际生效的日志匹配能收到 sshd-session 的失败记录
   jm=$(fail2ban-client get sshd journalmatch 2>/dev/null | sed 's/^Current match filter: *//' | tr '
 ' ' ' || true)
-  if ! grep -qE '_COMM=sshd-session|_SYSTEMD_UNIT=ssh\.service' <<<"$jm"; then
-    echo "⚠ sshd jail 实际生效的日志匹配（${jm:-读不到}）收不到 OpenSSH 10 的 sshd-session 失败记录，真实爆破不会被计数；请检查 /etc/fail2ban/ 下的覆盖配置"
+  # 只看关键字不够（如 "_COMM=sshd-session _SYSTEMD_UNIT=sshd.service" 要求同时满足，会一条都匹配不上）：
+  # 把实际生效的匹配条件原样交给 journalctl，和日志里真实存在的 SSH 登录失败记录对比
+  local fp='Failed password|Invalid user|authenticating user|Connection closed by .*\[preauth\]' total hit
+  # shellcheck disable=SC2086  # $jm 需要按 journalctl 的「字段=值 / +」语法拆成多个参数
+  total=$(journalctl -q --since=-7d -o cat _COMM=sshd + _COMM=sshd-session 2>/dev/null | grep -cE "$fp" || true)
+  # shellcheck disable=SC2086
+  hit=$(journalctl -q --since=-7d -o cat $jm 2>/dev/null | grep -cE "$fp" || true)
+  if [ -z "$jm" ] || { [ "${total:-0}" -gt 0 ] && [ "${hit:-0}" -lt "$total" ]; }; then
+    echo "⚠ sshd jail 实际生效的日志匹配（${jm:-读不到}）只能匹配到近 7 天 ${total:-0} 条 SSH 登录失败中的 ${hit:-0} 条，真实爆破会漏计；请检查 /etc/fail2ban/ 下的覆盖配置"
     F2B_FAIL=1; return 0
   fi
+  [ "${total:-0}" -gt 0 ] || echo "（日志里还没有 SSH 登录失败记录，日志匹配暂无法用真实数据验证）"
   # set -e 下函数返回非零会直接退出脚本，必须用 && || 接住返回码
   f2b_selftest 192.0.2.123 addr-set-sshd "$ports" && rc=0 || rc=$?
   # sshd 开着 IPv6 且系统没禁 IPv6：IPv6 也要单独测（table_family=ip 等配置会让 IPv6 完全没封）
