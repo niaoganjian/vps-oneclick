@@ -37,12 +37,21 @@ do_reinstall() {
       --ssh-key) check_pubkey "${a[i+1]:-}"; [ -f "${a[i+1]}" ] && a[i+1]=$(realpath "${a[i+1]}"); ((++i)) ;;
       --frpc-config)
         [ $((i + 1)) -lt ${#a[@]} ] || { echo "${a[i]} 缺少值，已取消"; exit 1; }
-        # 本地文件转绝对路径（后面 cd /root，相对路径会读到 /root 下同名旧配置）；URL 原样交给上游
+        # frpc 配置是重装后唯一的入口时，坏配置 = 失联：写启动项之前先拿到并校验实际要交付的那份文件
+        # URL：上游下载不检查 HTTP 错误（404 页面也会被当成配置），这里用 curl -f 先下载到本地
+        # 本地文件：转绝对路径（后面 cd /root，相对路径会读到 /root 下同名旧配置）
         case ${a[i+1]} in
-          http://* | https://*) ;;
+          http://* | https://*)
+            local fc; fc=$(mktemp /root/frpc-XXXXXX.conf); chmod 600 "$fc"
+            curl -fLsS --max-time 30 -o "$fc" "${a[i+1]}" || { rm -f "$fc"; echo "下载 frpc 配置失败（${a[i+1]}），已取消"; exit 1; }
+            a[i+1]=$fc ;;
           *) [ -r "${a[i+1]}" ] || { echo "frpc 配置文件 ${a[i+1]} 不存在或不可读，已取消"; exit 1; }
              a[i+1]=$(realpath "${a[i+1]}") ;;
         esac
+        # 基本校验（旧系统上一般没有 frpc 可做 frpc verify）：非空且写了服务端地址
+        grep -qiE '^[[:space:]]*server_?addr[[:space:]]*=' "${a[i+1]}" ||
+          { echo "frpc 配置 ${a[i+1]} 里没有 serverAddr / server_addr，像是无效配置，已取消"
+            [[ ${a[i+1]} == /root/frpc-*.conf ]] && rm -f "${a[i+1]}"; exit 1; }
         ((++i)) ;;
       --password | --username | --ssh-port | --web-port | --hold)
         [ $((i + 1)) -lt ${#a[@]} ] || { echo "${a[i]} 缺少值，已取消"; exit 1; }
@@ -376,6 +385,18 @@ EOF
     F2B_FAIL=1; return 0
   fi
   [ "${total:-0}" -gt 0 ] || echo "（日志里还没有 SSH 登录失败记录，日志匹配暂无法用真实数据验证）"
+  # 再用 fail2ban 自己的过滤器（会读入 filter.d/sshd.local 等覆盖）重放整份日志：
+  # 日志读得到、过滤规则却丢掉（旧 sshd.local 只认 sshd 前缀）时，真实爆破同样不会计数
+  local all matched
+  all=$(journalctl -q -o cat _COMM=sshd + _COMM=sshd-session 2>/dev/null | grep -cE "$fp" || true)
+  if [ "${all:-0}" -gt 0 ]; then
+    matched=$(timeout 60 fail2ban-regex "systemd-journal[journalflags=1]" "sshd[mode=aggressive]" 2>/dev/null |
+      awk '/^Lines:/{for(i=1;i<=NF;i++) if($i ~ /^matched/) print $(i-1)}' || true)
+    if [ -z "$matched" ] || [ "$matched" -lt "$all" ]; then
+      echo "⚠ sshd 过滤规则只识别出日志中 ${all} 条 SSH 登录失败里的 ${matched:-?} 条（可能被 /etc/fail2ban/filter.d/sshd.local 等旧规则覆盖），真实爆破会漏计"
+      F2B_FAIL=1; return 0
+    fi
+  fi
   # set -e 下函数返回非零会直接退出脚本，必须用 && || 接住返回码
   f2b_selftest 192.0.2.123 addr-set-sshd "$ports" && rc=0 || rc=$?
   # sshd 开着 IPv6 且系统没禁 IPv6：IPv6 也要单独测（table_family=ip 等配置会让 IPv6 完全没封）
