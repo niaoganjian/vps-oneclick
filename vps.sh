@@ -46,7 +46,7 @@ do_reinstall() {
     echo "检测到已设置 UEFI BootNext（下次启动目标），为免误清，已取消；请先确认/清除它再重装"; exit 1
   fi
   # BIOS + GRUB：grub-reboot 预约的一次性启动项同样会被上游 reset 清掉
-  if grub-editenv list 2>/dev/null | grep -q '^next_entry=.'; then
+  if { grub-editenv list 2>/dev/null; grub2-editenv list 2>/dev/null; } | grep -q '^next_entry=.'; then
     echo "检测到 GRUB 已预约一次性启动项（grub-reboot 的 next_entry），为免误清，已取消；请先确认/清除它再重装"; exit 1
   fi
   cd /root
@@ -142,12 +142,18 @@ v6_unsafe() {
   if [ -n "$dev" ] && ip -d link show dev "$dev" 2>/dev/null | grep -qE "$TUN"; then
     V6_WHY="IPv4 默认路由走的是隧道接口 $dev"; return 0
   fi
-  for peer in $(ss -Htnp state established 2>/dev/null | grep sshd | awk '{print $4}' | sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/:[0-9]+$//' | grep -E '^[0-9.]+$' | sort -u); do
-    dev=$(ip -4 route get "$peer" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-    if [ -n "$dev" ] && ip -d link show dev "$dev" 2>/dev/null | grep -qE "$TUN"; then
-      V6_WHY="SSH 会话($peer) 经隧道接口 $dev 连入"; return 0
+  # 回程要带上本机地址查（ip route get 对端 from 本机）：有按源地址选路的策略路由时只看对端会查错
+  local loc pr
+  while read -r loc peer; do
+    loc=$(sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/:[0-9]+$//' <<<"$loc")
+    peer=$(sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/:[0-9]+$//' <<<"$peer")
+    [[ $peer =~ ^[0-9.]+$ && $loc =~ ^[0-9.]+$ ]] || continue   # IPv6 会话前面已处理
+    pr=$(ip -4 route get "$peer" from "$loc" 2>/dev/null) || { V6_WHY="查不到 SSH 会话($peer) 的回程路由"; return 0; }
+    dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$pr")
+    if [ -z "$dev" ] || ip -d link show dev "$dev" 2>/dev/null | grep -qE "$TUN"; then
+      V6_WHY="SSH 会话($peer) 经隧道接口 ${dev:-未知} 连入"; return 0
     fi
-  done
+  done < <(ss -Htnp state established 2>/dev/null | grep sshd | awk '{print $3, $4}')
   if [[ $cli == *:* && $cli != ::ffff:* ]]; then V6_WHY="当前 SSH 经 IPv6($cli) 连入"; return 0; fi
   # sudo 等会清掉 SSH_CONNECTION：再看所有已建立的 sshd 连接，有一条来自 IPv6 就算不安全
   if ss -Htnp state established 2>/dev/null | grep sshd | awk '{print $4}' | grep -v '^\[::ffff:' | grep -q '^\['; then
