@@ -30,7 +30,8 @@ do_reinstall() {
   local i a=("$@")
   for ((i = 0; i < ${#a[@]}; i++)); do
     case ${a[i]} in
-      --ssh-key) check_pubkey "${a[i+1]:-}" ;;
+      # 文件形式转成绝对路径：后面会 cd /root，相对路径会让上游读到另一份同名文件
+      --ssh-key) check_pubkey "${a[i+1]:-}"; [ -f "${a[i+1]}" ] && a[i+1]=$(realpath "${a[i+1]}") ;;
       # 上游也认这些写法，但会绕过上面的校验，统一拒绝
       --ssh-key=* | --public-key*) echo "请用 --ssh-key <公钥或文件> 这种写法，已取消"; exit 1 ;;
     esac
@@ -49,6 +50,7 @@ do_reinstall() {
     sleep 5
   fi
   # reinstall.sh 不带 --username 会交互询问，一键场景默认 root
+  set -- "${a[@]}"   # 用校验/改写过的参数（公钥文件已是绝对路径）
   [[ " $* " == *" --username "* ]] || set -- --username root "$@"
   # 从这里起 reinstall.sh 可能已写下一次启动项：任何中断/失败都要撤销，否则下次随便一重启就清盘
   undo() {
