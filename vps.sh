@@ -155,6 +155,8 @@ v6_unsafe() {
   while read -r loc peer; do
     loc=$(sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/:[0-9]+$//' <<<"$loc")
     peer=$(sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/:[0-9]+$//' <<<"$peer")
+    # 来源是本机回环：多半经 frp 等本机代理转进来，代理自身走什么协议无法判断 → 不禁用
+    if [[ $peer == 127.* || $peer == ::1 ]]; then V6_WHY="有 SSH 会话经本机代理（来源 $peer，如 frp）接入，无法确认其不依赖 IPv6"; return 0; fi
     [[ $peer =~ ^[0-9.]+$ && $loc =~ ^[0-9.]+$ ]] || continue   # IPv6 会话前面已处理
     pr=$(ip -4 route get "$peer" from "$loc" 2>/dev/null) || { V6_WHY="查不到 SSH 会话($peer) 的回程路由"; return 0; }
     dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$pr")
@@ -263,6 +265,10 @@ EOF
   systemctl restart fail2ban || true
   # 等它起来再确认 sshd 监狱真的在工作（配置错时服务会起不来或监狱不存在）
   local i; for i in 1 2 3 4 5 6 7 8 9 10; do fail2ban-client status sshd >/dev/null 2>&1 && break; sleep 1; done
+  # 经 frp 等本机代理进来的 SSH，来源都是 127.0.0.1（在白名单里），本机 fail2ban 封不到
+  if pgrep -x frpc >/dev/null 2>&1 || ss -Htnp state established 2>/dev/null | grep -E '"sshd(-session)?"' | awk '{print $4}' | grep -qE '^(127\.|\[::1\]|\[::ffff:127\.)'; then
+    echo "⚠ 检测到 SSH 经本机代理（如 frp）接入：这类连接来源都是 127.0.0.1，本机 fail2ban 封不到，请在 frp 公网入口那端做防护"
+  fi
   if fail2ban-client status sshd >/dev/null 2>&1; then log "fail2ban 已启用，sshd 监狱工作中"
   else echo "⚠ fail2ban 未正常工作，请查看：journalctl -u fail2ban"; F2B_FAIL=1; fi
 }
@@ -287,13 +293,16 @@ setup_clock() {
   dpkg-query -W -f='${Status}' chrony 2>/dev/null | grep -q "install ok installed" && had_chrony=1
   log "安装 chrony 并设置时区 Asia/Shanghai"
   # 安装 chrony 会顺带卸掉 timesyncd：中途失败也要把校时服务恢复回来
-  if ! apt-get install -y chrony; then echo "⚠ chrony 安装失败"; clock_fallback; return 0; fi
+  if ! apt-get install -y chrony; then
+    if [ $had_chrony = 1 ]; then CLOCK_FAIL=1; CLOCK_KEPT=1; echo "⚠ chrony 更新失败（本机原有 chrony，保留不动）"; return 0; fi
+    echo "⚠ chrony 安装失败"; clock_fallback; return 0
+  fi
   systemctl enable chrony >/dev/null 2>&1 || true
   systemctl restart chrony || true
   # 最多等 30 秒；同步不上就换回 timesyncd，别让机器处于没人校时的状态
   if chronyc -n waitsync 6 0.5 0 5 >/dev/null 2>&1; then log "时间已同步：$(date '+%F %T %Z')"
   elif [ $had_chrony = 1 ]; then
-    CLOCK_FAIL=1; echo "⚠ chrony 30 秒内未同步（chrony 是本机原有的，保留不动；稍后用 chronyc tracking 查看）"
+    CLOCK_FAIL=1; CLOCK_KEPT=1; echo "⚠ chrony 30 秒内未同步（chrony 是本机原有的，保留不动；稍后用 chronyc tracking 查看）"
   else echo "⚠ chrony 30 秒内未同步"; clock_fallback; fi
 }
 # 回退到 systemd-timesyncd，并确认它真的在运行
@@ -338,6 +347,7 @@ do_init() {
   apt-get autoremove -y
   [ "${F2B_FAIL:-0}" = 1 ] && echo "⚠ 防爆破未成功启用，见上方提示"
   if [ "${CLOCK_NOSYNC:-0}" = 1 ]; then echo "⚠ 时钟：chrony 失败且回退 timesyncd 也失败，当前没有校时服务，见上方提示"
+  elif [ "${CLOCK_KEPT:-0}" = 1 ]; then echo "⚠ 时钟：本机原有 chrony 未能同步/更新，已保留原样未回退，见上方提示"
   elif [ "${CLOCK_FAIL:-0}" = 1 ]; then echo "⚠ 时钟：chrony 失败，已回退到 systemd-timesyncd"; fi
   log "完成。重启后执行 bash vps.sh check 核对"
 }
