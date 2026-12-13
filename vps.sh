@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键：重装 Debian 13 → 更新系统 → XanMod 内核(自动选 v1/v2/v3) → BBR+fq → 防爆破 → 时钟 → 可选禁用 IPv6
+# 一键：重装 Debian 13 → 更新系统 → XanMod 内核(自动选 v1/v2/v3) → BBR+fq → 防爆破 → 时钟 → 交换区 → 可选禁用 IPv6
 #
 # 用法：
 #   bash vps.sh                                    # 交互菜单（逐项选择、手动输入密码/端口）
@@ -8,9 +8,14 @@
 #   bash vps.sh init [--disable-ipv6]              # 第二步：重装后登录新系统执行（默认保留 IPv6）
 #   bash vps.sh check                              # 重启后核对结果
 #   bash vps.sh fail2ban | clock                   # 单独装：SSH 防爆破 / 时钟同步+北京时区
+#   bash vps.sh ipv6                               # 单独禁用 IPv6（不跑更新/内核等其他项）
+#   bash vps.sh swap                               # 单独建交换区（默认按内存自动定大小，SWAP_MB=2048 bash vps.sh swap 指定）
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "请用 root 运行"; exit 1; }
+# 同一时间只允许一个实例：两个实例同时改网卡/sysctl/fstab 会互相覆盖，回滚也会错
+exec 9>/run/vps-oneclick.lock
+flock -n 9 || { echo "另一个 vps.sh 正在运行，请等它结束再执行（确认没有在跑：fuser -v /run/vps-oneclick.lock 查占用者）"; exit 1; }
 
 log() { echo -e "\033[32m==> $*\033[0m"; }
 
@@ -148,19 +153,32 @@ EOF
 V6CONF=/etc/sysctl.d/99-disable-ipv6.conf
 # 禁用 IPv6 是否会把自己锁在外面：是则返回 0，并把原因放进 V6_WHY
 # 本机所有地址（含回环），一行一个
-my_addrs() { ip -o addr show 2>/dev/null | awk '{split($4,a,"/"); print a[1]}'; }
+# 查询失败或结果为空都返回失败（空结果会让"来源是不是本机"的判断全部落空）
+my_addrs() {
+  local a; a=$(ip -o addr show 2>/dev/null | awk '{split($4,a,"/"); print a[1]}') && [ -n "$a" ] || return 1
+  printf '%s\n' "$a"
+}
 # 有没有 SSH 会话来自本机（回环或本机任一地址）= 经本机代理（frp/HAProxy 等）转进来
 ssh_via_local_proxy() {
-  local me peer; me=$(my_addrs)
+  # 三态：0 经代理 / 1 没有 / 2 查不清（查询失败）。调用方对 2 各自保守处理：
+  # 禁用 IPv6 当作不安全；fail2ban 不新启用、也不动原有配置（不能因一次查询故障关掉已有防护）
+  local me peer est r li unk=0
+  est=$(ss -Htnp state established 2>/dev/null) || return 2
+  me=$(my_addrs) || return 2
   # 带方括号的是 IPv6（去括号和端口），否则是 IPv4（只去端口）；各只去一次端口，免得截掉 IPv6 末段
-  for peer in $(ss -Htnp state established 2>/dev/null | grep -E '"sshd(-session)?"' |
+  for peer in $(grep -E '"sshd(-session)?"' <<<"$est" |
       awk '{a=$4; if (a ~ /^\[/) {sub(/^\[/,"",a); sub(/\]:[0-9]+$/,"",a); sub(/^::ffff:/,"",a)} else sub(/:[0-9]+$/,"",a); print a}' | sort -u); do
     [[ $peer == 127.* || $peer == ::1 ]] && return 0
     grep -qxF "$peer" <<<"$me" && return 0
     # 来源在本机桥接网卡（docker0/br-* 等容器网络）后面 = 容器里的代理转进来的
-    local dev; dev=$(ip route get "$peer" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-    [ -n "$dev" ] && ip -d link show dev "$dev" 2>/dev/null | grep -qE '(^| )bridge( |$)' && return 0
+    # 路由/接口查询失败记为「查不清」，继续看其他会话（有确认的代理优先返回 0）
+    local dev; r=$(ip route get "$peer" 2>/dev/null) || { unk=1; continue; }
+    dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$r")
+    [ -n "$dev" ] || { unk=1; continue; }
+    li=$(ip -d link show dev "$dev" 2>/dev/null) || { unk=1; continue; }
+    grep -qE '(^| )bridge( |$)' <<<"$li" && return 0
   done
+  [ $unk = 0 ] || return 2
   return 1
 }
 # sshd 是否至少有一个 IPv4 监听（0.0.0.0 或非回环 IPv4）；只监听 IPv6 时禁用 IPv6 = 自断后路
@@ -171,6 +189,13 @@ sshd_has_ipv4_listen() {
   done
   return 1
 }
+# 接口是隧道类（底层可能走 IPv6），或连接口详情都查不到：都当作不能证明独立于 IPv6
+TUN_RE='wireguard|ip6tnl|ip6gre|ipip6|ip6ip6|gre6|vxlan|geneve|tun |tap '
+dev_tunnel_or_unknown() {
+  local li; li=$(ip -d link show dev "$1" 2>/dev/null) || return 0
+  # 网桥（docker0/br-*）后面是容器里的代理，公网入口可能是 IPv6，同样不能证明独立
+  grep -qE "$TUN_RE" <<<"$li" || grep -qE '(^| )bridge( |$)' <<<"$li"
+}
 v6_unsafe() {
   local cli=${SSH_CONNECTION:-}; cli=${cli%% *}   # 控制台/sudo 清环境时为空
   # 唯一可靠的证据：本次就是经 IPv4 SSH 登录进来的。控制台/无 SSH 会话时无法证明 IPv4 入口可用 → 不禁用
@@ -178,22 +203,36 @@ v6_unsafe() {
   if ! [[ $cli =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
     V6_WHY="当前不是经 IPv4 SSH 登录执行的（控制台/IPv6/sudo 清了环境），无法证明 IPv4 管理入口可用；请从 IPv4 SSH 登录后用 root 直接执行"; return 0
   fi
-  if ! ip -4 route show default 2>/dev/null | grep -q .; then V6_WHY="没有 IPv4 默认路由"; return 0; fi
+  local r4; r4=$(ip -4 route show default 2>/dev/null) || r4=""
+  if [ -z "$r4" ]; then V6_WHY="没有 IPv4 默认路由（或查询失败）"; return 0; fi
+  # IPv4 路由用 IPv6 下一跳（via inet6 fe80::1）：靠 IPv6 邻居发现，禁用后 IPv4 一起断
+  if grep -q ' via inet6 ' <<<"$r4"; then V6_WHY="IPv4 默认路由的下一跳是 IPv6 地址"; return 0; fi
   if ! sshd_has_ipv4_listen; then V6_WHY="sshd 没有 IPv4 监听（只监听 IPv6 或识别不到）"; return 0; fi
   # 经本机代理/容器转入的会话：真正的公网入口可能是 IPv6（如 Docker 发布端口），证明不了 IPv4 入口
-  if ssh_via_local_proxy; then V6_WHY="有 SSH 会话经本机代理或容器转入，公网入口可能依赖 IPv6"; return 0; fi
+  local pxy; ssh_via_local_proxy && pxy=0 || pxy=$?
+  if [ $pxy = 0 ]; then V6_WHY="有 SSH 会话经本机代理或容器转入，公网入口可能依赖 IPv6"; return 0; fi
+  if [ $pxy != 1 ]; then V6_WHY="查不清 SSH 会话是否经本机代理（连接或本机地址查询失败）"; return 0; fi
   # IPv4 默认路由、或任一 SSH 会话的回程，若走隧道类接口（底层可能是 IPv6，证明不了独立），禁用会连 IPv4 一起断
-  local dev peer TUN='wireguard|ip6tnl|ip6gre|ipip6|ip6ip6|gre6|vxlan|geneve|tun |tap '
-  dev=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-  if [ -n "$dev" ] && ip -d link show dev "$dev" 2>/dev/null | grep -qE "$TUN"; then
-    V6_WHY="IPv4 默认路由走的是隧道接口 $dev"; return 0
+  local dev peer
+  dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$r4")
+  if [ -z "$dev" ] || dev_tunnel_or_unknown "$dev"; then
+    V6_WHY="IPv4 默认路由走的是隧道接口或识别不了的接口（${dev:-未知}）"; return 0
   fi
   # frpc 在跑：管理入口可能就是它，而它的上游可能只走 IPv6（控制台执行时没有 SSH 会话也要拦）
   if pgrep -x frpc >/dev/null 2>&1; then V6_WHY="检测到 frpc 在运行，管理入口可能经它接入，无法确认其不依赖 IPv6"; return 0; fi
   # 回程要带上本机地址查（ip route get 对端 from 本机）：有按源地址选路的策略路由时只看对端会查错
-  local loc pr myaddrs
-  myaddrs=$(ip -o addr show 2>/dev/null | awk '{split($4,a,"/"); print a[1]}')
+  local loc pr myaddrs est sshl cport
+  myaddrs=$(my_addrs) || { V6_WHY="查询本机地址失败"; return 0; }
+  # 查询失败 ≠ 没有会话：拿不到已建立连接就无法证明安全
+  est=$(ss -Htnp state established 2>/dev/null) || { V6_WHY="查询已建立的 SSH 会话失败"; return 0; }
+  sshl=$(grep sshd <<<"$est" || true)
+  # 必须在其中找到执行本脚本的这条会话（对端 = SSH_CONNECTION 的地址:端口），否则后面的逐条检查证明不了什么
+  cport=$(awk '{print $2}' <<<"${SSH_CONNECTION:-}")
+  if ! awk -v a="$cli:$cport" -v b="[::ffff:$cli]:$cport" '$4==a || $4==b {f=1} END{exit !f}' <<<"$sshl"; then
+    V6_WHY="在已建立的连接里找不到当前 SSH 会话（$cli:$cport），无法确认它的回程"; return 0
+  fi
   while read -r loc peer; do
+    [ -n "$loc" ] || continue
     loc=$(sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/:[0-9]+$//' <<<"$loc")
     peer=$(sed -E 's/^\[::ffff:([0-9.]+)\]/\1/; s/:[0-9]+$//' <<<"$peer")
     # 来源是本机回环或本机任一地址：多半经 frp 等本机代理转进来，代理自身走什么协议无法判断 → 不禁用
@@ -202,14 +241,19 @@ v6_unsafe() {
     fi
     [[ $peer =~ ^[0-9.]+$ && $loc =~ ^[0-9.]+$ ]] || continue   # IPv6 会话前面已处理
     pr=$(ip -4 route get "$peer" from "$loc" 2>/dev/null) || { V6_WHY="查不到 SSH 会话($peer) 的回程路由"; return 0; }
+    if grep -q ' via inet6 ' <<<"$pr"; then V6_WHY="SSH 会话($peer) 的回程下一跳是 IPv6 地址"; return 0; fi
     dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$pr")
-    if [ -z "$dev" ] || ip -d link show dev "$dev" 2>/dev/null | grep -qE "$TUN"; then
-      V6_WHY="SSH 会话($peer) 经隧道接口 ${dev:-未知} 连入"; return 0
+    # 回程走 lo / local 路由 = 对端其实是本机（本机代理转入），同样证明不了公网入口
+    if [ "$dev" = lo ] || [[ $pr == local* ]]; then
+      V6_WHY="SSH 会话($peer) 的回程在本机（经本机代理转入），无法确认其不依赖 IPv6"; return 0
     fi
-  done < <(ss -Htnp state established 2>/dev/null | grep sshd | awk '{print $3, $4}')
+    if [ -z "$dev" ] || dev_tunnel_or_unknown "$dev"; then
+      V6_WHY="SSH 会话($peer) 经隧道接口或识别不了的接口（${dev:-未知}）连入"; return 0
+    fi
+  done < <(awk '{print $3, $4}' <<<"$sshl")
   if [[ $cli == *:* && $cli != ::ffff:* ]]; then V6_WHY="当前 SSH 经 IPv6($cli) 连入"; return 0; fi
   # sudo 等会清掉 SSH_CONNECTION：再看所有已建立的 sshd 连接，有一条来自 IPv6 就算不安全
-  if ss -Htnp state established 2>/dev/null | grep sshd | awk '{print $4}' | grep -v '^\[::ffff:' | grep -q '^\['; then
+  if awk '{print $4}' <<<"$sshl" | grep -v '^\[::ffff:' | grep -q '^\['; then
     V6_WHY="有 SSH 会话经 IPv6 连入"; return 0
   fi
   return 1
@@ -240,25 +284,65 @@ disable_ipv6() {
   log "禁用 IPv6"
   # 先改网络文件（ifupdown 残留 inet6 段在禁用后会让 networking 报错），全部成功后再写 sysctl
   # 备份放 /root：放进 interfaces.d 会被 source 进去；备份失败即中止
-  local f bak; bak=/root/interfaces-bak-$(date +%Y%m%d%H%M%S)
+  # 每一步都显式判失败（调用方可能处在 set -e 失效的上下文），任何一步失败都统一回滚
+  # 备份用 cp -a 保留原权限；按完整路径存放（interfaces 与 interfaces.d/ 下可能同名）
+  local f bak tmp targets=() changed=() had_conf=0 ok=1 wrote=0
+  # 独占的备份目录（同一秒内再跑一次也不会复用、互相覆盖备份）
+  bak=$(mktemp -d "/root/interfaces-bak-$(date +%Y%m%d%H%M%S)-XXXX") || { echo "⚠ 创建备份目录失败，未做任何改动"; return 1; }
   for f in /etc/network/interfaces /etc/network/interfaces.d/*; do
-    [ -f "$f" ] && grep -qE '^\s*iface\s+\S+\s+inet6' "$f" || continue
-    mkdir -p "$bak"
-    cp -a "$f" "$bak/"
-    # 段落结束于下一条 ifupdown 顶层指令（另一个 inet6 iface 仍要注释）；source 行等照常保留
-    awk '/^[[:space:]]*iface[[:space:]]+[^[:space:]]+[[:space:]]+inet6([[:space:]]|$)/{c=1; print "#" $0; next}
-         c && /^[[:space:]]*(iface|auto|allow-[^[:space:]]+|source|source-directory|mapping|rename|no-auto-down|no-scripts)([[:space:]]|$)/{c=0}
-         { print (c ? "#" : "") $0 }' "$f" > "$f.new"
-    mv "$f.new" "$f"
-    log "已注释 $f 里的 inet6 段（备份在 $bak）"
+    [ -f "$f" ] && grep -qE '^\s*iface\s+\S+\s+inet6' "$f" && targets+=("$f")
   done
-  cat > "$V6CONF" <<'EOF'
-net.ipv6.conf.all.disable_ipv6 = 1
-net.ipv6.conf.default.disable_ipv6 = 1
-net.ipv6.conf.lo.disable_ipv6 = 1
-EOF
-  sysctl -q -p "$V6CONF"
-  V6_DONE=1
+  # 符号链接：备份只存下链接本身，改写会落到链接目标上，回滚也还原不了 → 一处都不动，交给人工
+  for f in "${targets[@]}" "$V6CONF"; do
+    if [ -L "$f" ]; then log "$f 是符号链接，为免改坏链接目标，不自动禁用 IPv6（未做任何改动），请手动处理"; rmdir "$bak" 2>/dev/null || true; return 0; fi
+  done
+  for f in "${targets[@]}"; do
+    if ! { mkdir -p "$bak${f%/*}" && cp -a "$f" "$bak$f"; }; then echo "⚠ 备份 $f 失败"; ok=0; break; fi
+    # 临时文件放本轮独占的备份目录（不会撞已有文件，残留也不会被 interfaces.d 的 source 读进去）
+    # 段落结束于下一条 ifupdown 顶层指令（另一个 inet6 iface 仍要注释）；source 行等照常保留
+    if ! { tmp=$(mktemp "$bak/.new.XXXXXX") &&
+           awk '/^[[:space:]]*iface[[:space:]]+[^[:space:]]+[[:space:]]+inet6([[:space:]]|$)/{c=1; print "#" $0; next}
+         c && /^[[:space:]]*(iface|auto|allow-[^[:space:]]+|source|source-directory|mapping|rename|no-auto-down|no-scripts)([[:space:]]|$)/{c=0}
+         { print (c ? "#" : "") $0 }' "$f" > "$tmp" &&
+           chmod --reference="$f" "$tmp" && chown --reference="$f" "$tmp"; }; then
+      rm -f "${tmp:-}"; echo "⚠ 生成 $f 的新内容失败（原文件未动）"; ok=0; break
+    fi
+    # 从这里起原文件可能被改动，才记入回滚清单（之前失败时原文件完好，回滚反而可能截断它）
+    changed+=("$f")
+    if ! mv -f "$tmp" "$f"; then rm -f "$tmp"; echo "⚠ 替换 $f 失败"; ok=0; break; fi
+    log "已注释 $f 里的 inet6 段（备份在 $bak$f）"
+  done
+  if [ $ok = 1 ] && [ -f "$V6CONF" ]; then
+    had_conf=1
+    { mkdir -p "$bak${V6CONF%/*}" && cp -a "$V6CONF" "$bak$V6CONF"; } || { echo "⚠ 备份 $V6CONF 失败"; ok=0; }
+  fi
+  if [ $ok = 1 ]; then
+    wrote=1
+    # 写完核对内容（磁盘满等会留下空/截断文件，而 sysctl -p 空文件也返回成功）
+    if printf '%s\n' 'net.ipv6.conf.all.disable_ipv6 = 1' 'net.ipv6.conf.default.disable_ipv6 = 1' \
+         'net.ipv6.conf.lo.disable_ipv6 = 1' > "$V6CONF" &&
+       grep -qx 'net.ipv6.conf.lo.disable_ipv6 = 1' "$V6CONF" && sysctl -q -p "$V6CONF"; then
+      V6_DONE=1; rmdir "$bak" 2>/dev/null || true; return 0
+    fi
+  fi
+  # 撤销本轮写下的持久配置，免得下次重启才突然生效
+  echo "⚠ 禁用 IPv6 未完成，撤销本轮修改…"
+  local rbad=0
+  for f in "${changed[@]}"; do
+    if cp -p "$bak$f" "$f" && cmp -s "$bak$f" "$f"; then echo "  已还原 $f"
+    else rbad=1; echo "  ⚠ 还原 $f 失败，备份在 $bak$f，请手动恢复"; fi
+  done
+  if [ $wrote = 1 ]; then
+    if [ $had_conf = 1 ]; then
+      if cp -p "$bak$V6CONF" "$V6CONF" && cmp -s "$bak$V6CONF" "$V6CONF"; then echo "  已还原原有的 $V6CONF"
+      else rbad=1; echo "  ⚠ 还原 $V6CONF 失败，备份在 $bak$V6CONF，请手动恢复"; fi
+    elif rm -f "$V6CONF" && [ ! -e "$V6CONF" ]; then echo "  已删除 $V6CONF"
+    else rbad=1; echo "  ⚠ 删除 $V6CONF 失败，请手动删除"; fi
+  fi
+  echo "  运行时状态：$(v6_any_on && echo 仍有接口开着 IPv6 || echo 所有接口已禁用)（失败前可能已部分生效）"
+  if [ $rbad = 1 ]; then echo "  ⚠⚠ 有文件未能恢复：处理好上面列出的文件之前，暂勿重启，否则可能失联"
+  else echo "  持久配置已全部恢复原样，重启后按原配置"; fi
+  return 1
 }
 
 # sshd 实际监听的端口（不信 sshd -T：ssh.socket 激活或 ListenAddress 带端口时它会报错端口）
@@ -320,11 +404,15 @@ setup_fail2ban() {
   local ports admin
   # 必须用 .local：jail.d/*.conf 按文件名排序读取，"99-…" 排在 Debian 的 defaults-debian.conf 之前，
   # 会被它的 enabled/journalmatch 覆盖；jail.d/*.local 在所有 .conf 之后读取，才能真正生效
-  rm -f /etc/fail2ban/jail.d/99-vps-oneclick.conf   # 旧版本写的文件（会被覆盖，没用），清掉
   ports=$(sshd_ports)
   [ -n "$ports" ] || { echo "⚠ 识别不到 sshd 实际监听端口，为免封错端口，跳过防爆破"; F2B_FAIL=1; return 0; }
   # SSH 经共享代理/容器转入：所有失败都记在代理地址上，封它 = 把整个入口（包括你自己）封掉 → 不启用
-  if ssh_via_local_proxy; then
+  local pxy; ssh_via_local_proxy && pxy=0 || pxy=$?
+  if [ $pxy = 2 ]; then
+    echo "⚠ 查不清 SSH 是否经本机代理（连接或本机地址查询失败），本轮不启用防爆破；原有 fail2ban 配置保持不动"
+    F2B_FAIL=1; return 0
+  fi
+  if [ $pxy = 0 ]; then
     echo "⚠ 当前 SSH 经本机代理或容器转入，sshd 只能看到代理地址，启用封禁会把整个入口连同你自己一起封掉；"
     echo "  已跳过 SSH 防爆破，请在能看到真实客户端 IP 的公网入口（代理那一层）做限速/封禁"
     f2b_disable_sshd
@@ -340,6 +428,8 @@ setup_fail2ban() {
   admin=${F2B_ADMIN:-}   # 只放行管理员明确确认过的地址（菜单里询问；命令行可用 F2B_ADMIN=IP）
   log "安装 fail2ban（SSH 端口 $ports；白名单：本机回环${admin:+ + 已确认的管理来源 $admin}）"
   apt-get install -y fail2ban python3-systemd nftables
+  # 旧版本写的文件（会被 Debian 默认配置覆盖，没用）：到确定要写新配置时才清，前面任何跳过都不动原有配置
+  rm -f /etc/fail2ban/jail.d/99-vps-oneclick.conf
   # 全部只写在 [sshd] 里：写进 [DEFAULT] 会改掉本机其他 jail（如 nginx 读日志文件的）的后端，让它们静默失效
   cat > $F2B_CONF <<EOF
 [sshd]
@@ -407,7 +497,11 @@ EOF
     f2b_selftest 2001:db8::123 addr6-set-sshd "$ports" && rc=0 || rc=$?
   fi
   case $rc in
-    0) log "fail2ban 已启用，sshd 监狱工作中（封禁自检通过）" ;;
+    0) log "fail2ban 已启用，sshd 监狱工作中（封禁自检通过）"
+       echo "  提示：aggressive 模式下，部分认证前断开也可能计入失败（如重启时反复试连、客户端断线自动重连）；"
+       echo "  本脚本默认 10 分钟 5 次封 1 小时（/etc/fail2ban/ 下若有其他覆盖配置，以实际为准）。"
+       echo "  疑似把自己封了（连上即断、拿不到 SSH 标识）：从别的出口登录本机，先 fail2ban-client status sshd 核对被封的是你的出口 IP，"
+       echo "  再 fail2ban-client set sshd unbanip <该IP>；或等封禁到期自动解封" ;;
     2) F2B_FAIL=1 ;;   # 原因已在自检里说明
     *) echo "⚠ fail2ban 运行中但封禁自检失败，实际封不了；请查看 journalctl -u fail2ban 与 /etc/fail2ban/ 下的覆盖配置"; F2B_FAIL=1 ;;
   esac
@@ -510,19 +604,105 @@ clock_fallback() {
   else CLOCK_NOSYNC=1; echo "⚠ 回退 timesyncd 也失败了，当前没有校时服务；请手动执行：apt-get install -y systemd-timesyncd"; fi
 }
 
+# 交换区：建 /swapfile，写入 fstab 开机挂载
+# 默认按内存自动定大小（SWAP_MB 可指定）：≤2G 内存给 2 倍；2~8G 与内存相同；>8G 固定 4G
+# 已有任何交换区、/swapfile 已存在、btrfs、磁盘不够都跳过；失败置 SWAP_FAIL=1
+SWAPFILE=/swapfile
+swap_auto_mb() {
+  local m; m=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+  [[ ${m:-} =~ ^[0-9]+$ ]] && [ "$m" -gt 0 ] || { echo 1024; return; }   # 读不到内存就退回 1G
+  if [ "$m" -le 2048 ]; then echo $((m * 2)); elif [ "$m" -le 8192 ]; then echo "$m"; else echo 4096; fi
+}
+# 把 /swapfile 登记进 fstab（已登记则不动）：先补齐原文件末尾换行，写完回读核对，失败还原
+# 只认会开机自动挂载的登记（带 noauto 的不算）
+swap_in_fstab() { awk -v f="$SWAPFILE" '$1==f && $3=="swap" && $4!~/(^|,)noauto(,|$)/{h=1} END{exit !h}' /etc/fstab 2>/dev/null; }
+swap_fstab() {
+  local bk
+  swap_in_fstab && return 0
+  # 已登记成 noauto：是有意不开机挂载，保留原配置不追加重复行，但不能报「重启后保持」
+  if awk -v f="$SWAPFILE" '$1==f && $3=="swap"{h=1} END{exit !h}' /etc/fstab 2>/dev/null; then
+    echo "⚠ /etc/fstab 里 $SWAPFILE 登记为 noauto，已保留原配置，重启后不会自动挂载"; return 1
+  fi
+  bk=$(mktemp /etc/.fstab-vps-bak.XXXXXX) && cp -p /etc/fstab "$bk" || { rm -f "${bk:-}"; echo "⚠ 备份 /etc/fstab 失败，未登记交换区，重启后不会自动挂载"; return 1; }
+  if { [ ! -s /etc/fstab ] || [ -z "$(tail -c1 /etc/fstab)" ] || echo >> /etc/fstab; } &&
+     printf '%s none swap sw 0 0\n' "$SWAPFILE" >> /etc/fstab && swap_in_fstab; then
+    rm -f "$bk"; return 0
+  fi
+  if cp -p "$bk" /etc/fstab; then rm -f "$bk"; else echo "⚠ 还原 /etc/fstab 失败，原文件备份在 $bk"; fi
+  echo "⚠ 写入 /etc/fstab 失败：交换区本次已启用，但重启后不会自动挂载（修好后重跑 bash vps.sh swap 会补登记）"
+  return 1
+}
+setup_swap() {
+  local mb=${SWAP_MB:-$(swap_auto_mb)} avail cur
+  # 只查一次：查询失败不能当成「没有交换区」去新建，也不能当成「已登记」跳过
+  if ! cur=$(swapon --noheadings --show=NAME,SIZE 2>/dev/null); then
+    echo "⚠ 查询现有交换区失败（swapon），为免重复创建或漏登记，本次不改动"; SWAP_FAIL=1; return 0
+  fi
+  local names; names=$(awk '{print $1}' <<<"$cur"); cur=$(printf %s "$cur" | tr -s ' \n' ' ')   # 不用 <<<：它会补换行，空结果也变成一个空格
+  if [ -n "$names" ]; then
+    # /swapfile 在用但没登记（上次写 fstab 失败，或管理员临时开的）：
+    # 只有显式 bash vps.sh swap / 菜单 7 才补登记；init 不改动原有配置，只提示
+    if grep -qxF "$SWAPFILE" <<<"$names" && ! swap_in_fstab; then
+      if [ "${SWAP_REPAIR:-0}" != 1 ]; then
+        echo "⚠ $SWAPFILE 在用，但 /etc/fstab 里没有开机自动挂载的登记（未登记或为 noauto），本次不改动；需要持久化请执行 bash vps.sh swap"
+      elif swap_fstab; then log "已把在用的 $SWAPFILE 补登记到 /etc/fstab（重启后保持）"; return 0
+      else SWAP_FAIL=1; return 0; fi
+    fi
+    log "已有交换区（$cur），跳过"; return 0
+  fi
+  # 统一按十进制（前导零在 $(( )) 里会被当八进制，和 dd 的理解不一致）；上限 1T 防手误
+  if [[ $mb =~ ^[0-9]{1,7}$ ]]; then mb=$((10#$mb)); else mb=0; fi
+  if [ "$mb" -lt 128 ]; then echo "⚠ SWAP_MB 必须是 128~9999999 的整数（单位 MB），跳过交换区"; SWAP_FAIL=1; return 0; fi
+  if [ -e "$SWAPFILE" ] || [ -L "$SWAPFILE" ]; then
+    echo "⚠ $SWAPFILE 已存在但未启用，为免覆盖已有文件，跳过；确认没用就删掉后重跑 bash vps.sh swap"; SWAP_FAIL=1; return 0
+  fi
+  # btrfs 上普通交换文件会被拒（需 nocow 等专门处理），不在这里折腾
+  if [ "$(stat -f -c %T / 2>/dev/null)" = btrfs ]; then echo "⚠ 根分区是 btrfs，跳过交换区（需手动用 btrfs filesystem mkswapfile）"; SWAP_FAIL=1; return 0; fi
+  avail=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}')
+  if ! [[ ${avail:-} =~ ^[0-9]+$ ]] || [ "$avail" -lt $((mb + 1024)) ]; then
+    echo "⚠ 根分区剩余 ${avail:-未知}MB，放 ${mb}MB 交换文件后不足 1G 余量，跳过"; SWAP_FAIL=1; return 0
+  fi
+  log "创建 ${mb}MB 交换文件 $SWAPFILE"
+  # dd 写满实际数据块（fallocate 的空洞文件在部分文件系统上 swapon 会拒）；先收紧权限再写
+  if ! { (umask 077; dd if=/dev/zero of="$SWAPFILE" bs=1M count="$mb" status=none) &&
+         chmod 600 "$SWAPFILE" && mkswap -q "$SWAPFILE" && swapon "$SWAPFILE"; }; then
+    swapoff "$SWAPFILE" 2>/dev/null || true; rm -f "$SWAPFILE"
+    echo "⚠ 创建交换文件失败，已清理"; SWAP_FAIL=1; return 0
+  fi
+  if ! swap_fstab; then SWAP_FAIL=1; return 0; fi   # 原因已由 swap_fstab 打印
+  log "交换区已启用：$(swapon --noheadings --show=NAME,SIZE | tr -s ' \n' ' ')（已写入 /etc/fstab，重启后保持）"
+}
+
+do_swap() { SWAP_FAIL=0 SWAP_REPAIR=1; setup_swap; [ "$SWAP_FAIL" = 0 ] || exit 1; }
+
+# 单独禁用 IPv6：不跑 apt（无需预检），不安全时 disable_ipv6 会跳过 → 以失败退出
+do_ipv6() {
+  local V6_DONE=0   # 成功标记只能由本轮 disable_ipv6 设置（不吃继承的环境变量）
+  # 不能写成 disable_ipv6 || exit 1：|| 左侧的函数体内 set -e 整体失效；失败时 return 1 会在这里按 set -e 退出
+  disable_ipv6
+  if [ "$V6_DONE" != 1 ]; then
+    if [ -f "$V6CONF" ] && v6_any_on; then
+      echo "⚠ 本轮未禁用，但有遗留的 $V6CONF：下次重启或软件包重载 sysctl 时会生效。不想禁用请 rm $V6CONF"
+    fi
+    exit 1
+  fi
+  log "已禁用 IPv6（即时生效，重启后保持）。恢复：rm $V6CONF，用 /root/interfaces-bak-* 还原网卡配置后重启"
+}
+
 # 单独从菜单/命令行执行时也会跑 apt，同样要先过 IPv6 预检
 run_alone() {
   export DEBIAN_FRONTEND=noninteractive; v6_preflight; apt-get update; "$1"
-  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || exit 1
+  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}" = 000 ] || exit 1
 }
 
 # 各项开关默认全开；菜单里可逐项关掉
 # 禁用 IPv6 默认关：只有公网 IPv6、IPv4 是私网的机器禁用后会远程失联，必须由操作者确认后显式开启
-UPG=1 TOOLS=1 KERNEL=1 BBR=1 F2B=1 CLOCK=1 NOV6=0
+UPG=1 TOOLS=1 KERNEL=1 BBR=1 F2B=1 CLOCK=1 SWAP=1 NOV6=0
 
 do_init() {
   export DEBIAN_FRONTEND=noninteractive
   local o=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+  V6_DONE=0 V6_LEFTOVER=0   # 只按本轮结果判断（不吃继承的环境变量）；menu_init 之后还要读 V6_LEFTOVER，不能 local
   v6_preflight   # 必须在任何 apt 操作之前
   apt-get update
   if [ $UPG = 1 ]; then log "更新系统"; apt-get "${o[@]}" full-upgrade -y; fi
@@ -534,6 +714,7 @@ do_init() {
   [ $BBR = 1 ] && enable_bbr
   [ $F2B = 1 ] && setup_fail2ban
   [ $CLOCK = 1 ] && setup_clock
+  [ $SWAP = 1 ] && setup_swap
   [ $NOV6 = 1 ] && disable_ipv6
   # 只即时应用本轮写的配置（不用 sysctl --system，免得重载上次残留的禁用 IPv6 配置把 IPv6 SSH 断掉）
   if [ -f "$V6CONF" ] && [ "${V6_DONE:-0}" != 1 ]; then
@@ -545,6 +726,7 @@ do_init() {
   if [ "${CLOCK_NOSYNC:-0}" = 1 ]; then echo "⚠ 时钟：chrony 失败且回退 timesyncd 也失败，当前没有校时服务，见上方提示"
   elif [ "${CLOCK_KEPT:-0}" = 1 ]; then echo "⚠ 时钟：本机原有 chrony 未能同步/更新，已保留原样未回退，见上方提示"
   elif [ "${CLOCK_FAIL:-0}" = 1 ]; then echo "⚠ 时钟：chrony 失败，已回退到 systemd-timesyncd"; fi
+  [ "${SWAP_FAIL:-0}" = 1 ] && echo "⚠ 交换区未成功启用，见上方提示"
   log "完成。重启后执行 bash vps.sh check 核对"
 }
 
@@ -609,6 +791,7 @@ menu_init() {
   yn "SSH 防爆破 (fail2ban)" || F2B=0
   ask_admin_ip
   yn "时钟同步 (chrony + 北京时区)" || CLOCK=0
+  yn "交换区 (${SWAP_MB:-$(swap_auto_mb)}MB /swapfile，已有交换区则跳过)" || SWAP=0
   if yn "禁用 IPv6（确认本机有公网 IPv4 再选 y）" n; then NOV6=1; fi
   do_init
   # 此时改动已做完：这里读不到输入不能再说"未做任何改动"
@@ -616,20 +799,22 @@ menu_init() {
   local r d=y
   [ "${V6_LEFTOVER:-0}" = 1 ] && { d=n; echo "⚠ 有遗留的禁用 IPv6 配置，重启后 IPv6 会被禁用；确认无影响再重启，否则先删掉 $V6CONF"; }
   # 防爆破/时钟有失败：先处理再重启（尤其没有校时服务时），默认不重启
-  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || { d=n; echo "⚠ 有项目未成功（见上方提示），建议先处理再重启"; }
+  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}" = 000 ] || { d=n; echo "⚠ 有项目未成功（见上方提示），建议先处理再重启"; }
   read -rp "现在重启？(y/n) [$d]: " r </dev/tty || { echo; echo "初始化改动已保留，尚未重启；请手动 reboot"; exit 1; }
   # reboot 只是发出请求、立刻返回：不 exit 的话会先打出下面的「未重启」
   if [[ ${r:-$d} =~ ^[Yy] ]]; then echo "正在重启…"; reboot; exit 0; fi
   echo "未重启；新内核等改动要重启后才生效"
-  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || exit 1
+  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}" = 000 ] || exit 1
 }
 
 menu() {
   echo "1) 重装 Debian 13（清盘）"
-  echo "2) 初始化：更新/工具/内核/BBR/防爆破/时钟/可选禁用IPv6（重装后执行）"
+  echo "2) 初始化：更新/工具/内核/BBR/防爆破/时钟/交换区/可选禁用IPv6（重装后执行）"
   echo "3) 检查结果"
   echo "4) SSH 防爆破（fail2ban）"
   echo "5) 时钟同步（chrony + 北京时区）"
+  echo "6) 禁用 IPv6"
+  echo "7) 交换区（${SWAP_MB:-$(swap_auto_mb)}MB /swapfile）"
   echo "0) 退出"
   local c; ask c "请选择" 2
   case $c in
@@ -639,6 +824,8 @@ menu() {
     4) F2B=1; ask_admin_ip; if [ "$F2B" = 1 ]; then run_alone setup_fail2ban; fi
        [ "${F2B_FAIL:-0}" = 0 ] || exit 1 ;;
     5) run_alone setup_clock ;;
+    6) if yn "禁用 IPv6（确认本机有公网 IPv4 再选 y）" n; then do_ipv6; fi ;;
+    7) do_swap ;;
     *) exit 0 ;;
   esac
 }
@@ -679,6 +866,21 @@ do_check() {
     if [ "$v" = yes ]; then echo "时钟:     已同步（未装 chrony），$(date '+%F %T %Z')"
     else echo "时钟:     未同步（未装 chrony），$(date '+%F %T %Z')"; bad=1; fi
   else echo "时钟:     查询失败（timedatectl 无响应），$(date '+%F %T %Z')"; bad=1; fi
+  # 没有交换区只提示不判失败（可能是有意不建）；fstab 里登记了却没启用才算异常
+  if v=$(swapon --noheadings --show=NAME,SIZE,USED 2>/dev/null); then
+    if [ -n "$v" ]; then echo "交换区:   $(tr -s ' \n' ' ' <<<"$v")"
+    else echo "交换区:   无（需要可执行 bash vps.sh swap）"; fi
+    # fstab 里应自动启用的交换项（排除 noauto）逐个核对是否在用（另有交换区在用时也要查）
+    local act d ents; act=$(awk '{print $1}' <<<"$v" | xargs -r -n1 readlink -f) || true   # 个别路径解析不了不中断检查
+    if ents=$(awk '$1!~/^#/ && $3=="swap" && $4!~/(^|,)noauto(,|$)/{print $1}' /etc/fstab 2>/dev/null); then
+      for f in $ents; do
+        d=${f//\"/}   # fstab 允许 UUID="..." 带引号写法，findfs 不认引号
+        if [[ $d == *=* ]] && ! d=$(findfs "$d" 2>/dev/null); then echo "交换区:   /etc/fstab 登记的 $f 找不到对应设备"; bad=1; continue; fi
+        d=$(readlink -f "$d" 2>/dev/null) || d=""
+        if [ -z "$d" ] || ! grep -qxF "$d" <<<"$act"; then echo "交换区:   /etc/fstab 登记的 $f 未启用"; bad=1; fi
+      done
+    else echo "交换区:   读取 /etc/fstab 失败"; bad=1; fi
+  else echo "交换区:   查询失败"; bad=1; fi
   [ $bad = 0 ] || { echo "有检查项未通过"; return 1; }
 }
 
@@ -686,10 +888,12 @@ case ${1:-} in
   reinstall) shift; do_reinstall "$@" ;;
   init) [ "${2:-}" = --disable-ipv6 ] && NOV6=1
         [ "${F2B_DIRECT:-0}" = 1 ] || { F2B=0; echo "提示：命令行 init 未加 F2B_DIRECT=1（确认 SSH 入口直连），本次不装防爆破"; }
-        do_init; [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}" = 00 ] || exit 1 ;;
+        do_init; [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}" = 000 ] || exit 1 ;;
   check) do_check ;;
   fail2ban) run_alone setup_fail2ban ;;
   clock) run_alone setup_clock ;;
+  ipv6) do_ipv6 ;;
+  swap) do_swap ;;
   "") menu ;;
-  *) sed -n '2,11p' "$0"; exit 1 ;;
+  *) sed -n '2,12p' "$0"; exit 1 ;;
 esac
