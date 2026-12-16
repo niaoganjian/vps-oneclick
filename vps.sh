@@ -615,7 +615,8 @@ f2b_found() {
 f2b_selftest() {
   local t=$1 set=$2 ports=$3 i in=0 rules p miss=""
   fail2ban-client set sshd banip "$t" >/dev/null 2>&1 || true
-  for i in 1 2 3 4 5; do nft list ruleset 2>/dev/null | grep -qF "$t" && { in=1; break; }; sleep 1; done
+  # 重启后的首次封禁要现建 f2b-table（按需建表），小内存机刚跑完 apt 时可能超过 5 秒：最多等 15 秒，进了集合就停
+  for i in $(seq 15); do nft list ruleset 2>/dev/null | grep -qF "$t" && { in=1; break; }; sleep 1; done
   # 只认挂在 hook input 链上、引用该集合并按端口封禁的规则
   # 只认 fail2ban 自己的独立基链（table f2b-table / chain f2b-chain，hook input）：
   # 追加到站点已有 input 链末尾时，前面的 SSH 放行规则会先 accept，封禁规则根本走不到
