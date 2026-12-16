@@ -1,0 +1,204 @@
+# vps-oneclick
+
+把一台新 VPS 一键重装成 **Debian 13**，再完成常用优化和安全加固。脚本只有一个 Bash 文件，有交互菜单，也能直接用命令行跑。
+
+> **重装系统这一步调用的是 [bin456789/reinstall](https://github.com/bin456789/reinstall)（王煎饼的一键 DD / 重装脚本）**，本仓库没有重新实现。脚本会先从 GitHub 下载它，下载失败再走作者的国内镜像 cnb.cool。感谢原作者。
+
+---
+
+## 功能一览
+
+| 功能 | 说明 |
+|---|---|
+| 重装 Debian 13 | 调用 bin456789/reinstall，**会清空整块硬盘**。支持密码或公钥登录、自定义 SSH 端口 |
+| 系统更新、常用工具 | `full-upgrade`，并安装 curl、vim、htop、unzip、jq、dig、iperf3、mtr |
+| XanMod 内核 | 自动识别 CPU 等级，选装 v1、v2 或 v3 版本。非 x86_64、开着 Secure Boot、读不到 Secure Boot 状态时都会跳过 |
+| BBR + fq | 开启 BBR 拥塞控制和 fq 队列 |
+| SSH 防爆破 | fail2ban：10 分钟内失败 5 次封 1 小时，使用 nftables。装完会真的封一次测试地址来自检 |
+| 时钟同步 | chrony，时区设为北京时间（SS2022 等协议对时间敏感） |
+| 交换区 | 按内存自动定大小，建 `/swapfile` 并写入 fstab |
+| 禁用 IPv6（可选） | 会先确认当前 SSH 不依赖 IPv6，防止把自己锁在外面 |
+| 禁止中国大陆直连（可选） | nftables + APNIC 官方数据。**SSH 端口永远放行**，支持白名单 |
+| 禁 ping（可选） | 不回应 ICMP echo，ping.pe 这类探测会显示 100% 丢包 |
+| 检查结果 | 一条命令核对以上各项是否生效 |
+| 备份与回滚 | 除重装外，**每项改动前都自动备份**，并生成可以直接复制执行的回滚说明 |
+
+## 适用范围
+
+- 重装：bin456789/reinstall 支持的绝大多数 KVM / 独服都能用，详见上游说明。
+- 初始化和其余功能：针对 **Debian 13**，需要 root 和 systemd。作者在 1 核 1G 的 KVM 上做过完整实测：从零安装、重复执行、故障注入、照回滚说明回滚、多次重启。
+- OpenVZ、LXC 这类容器 VPS 不能换内核，也不能重装，不适用。
+
+---
+
+## 快速开始
+
+### 第一步：重装（会清空整盘）
+
+在**旧系统**上以 root 执行：
+
+```bash
+curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/main/vps.sh
+bash vps.sh            # 进入菜单，选 1
+```
+
+也可以直接用命令行：
+
+```bash
+# 公钥登录（推荐）：公钥会成为唯一凭据，脚本会先校验并显示指纹
+bash vps.sh reinstall --ssh-key "ssh-ed25519 AAAA... you@pc" --ssh-port 22
+
+# 密码登录
+bash vps.sh reinstall --password '你的密码' --ssh-port 22
+```
+
+脚本会自动重启开始重装，耗时取决于机器和网络。重装期间可以在服务商的 VNC 里看进度。
+
+> 注意：新系统 SSH 端口填多少，装好后就用这个端口连，用户名是 `root`。
+
+### 第二步：初始化
+
+装好后登录新系统。新系统是精简版，先装 curl：
+
+```bash
+apt-get update && apt-get install -y curl
+curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/main/vps.sh
+bash vps.sh            # 菜单选 2，逐项选择 y/n
+```
+
+用命令行跑时，**必须**用 `F2B_DIRECT=1` 确认 SSH 是直连本机的，否则不装防爆破（原因见下文「常见问题」）：
+
+```bash
+F2B_DIRECT=1 bash vps.sh init                    # 保留 IPv6
+F2B_DIRECT=1 bash vps.sh init --disable-ipv6     # 同时禁用 IPv6
+```
+
+### 第三步：重启并检查
+
+```bash
+reboot
+# 重启后重新登录
+bash vps.sh check
+```
+
+最后一行显示 `✔ 全部检查通过` 就完成了。
+
+---
+
+## 全部命令
+
+| 命令 | 作用 |
+|---|---|
+| `bash vps.sh` | 交互菜单 |
+| `bash vps.sh reinstall [参数]` | 重装 Debian 13。参数见下表 |
+| `bash vps.sh init [--disable-ipv6]` | 初始化全套 |
+| `bash vps.sh check` | 检查各项结果，有异常时退出码为 1 |
+| `bash vps.sh fail2ban` | 单独安装或修复 SSH 防爆破（命令行要加 `F2B_DIRECT=1`） |
+| `bash vps.sh clock` | 单独设置时钟同步和北京时区 |
+| `bash vps.sh swap` | 单独建交换区，或给在用但没登记的交换区补登记到 fstab |
+| `bash vps.sh ipv6` | 单独禁用 IPv6 |
+| `bash vps.sh cnblock` | 禁止中国大陆直连本机。重跑一次会更新数据并应用白名单 |
+| `bash vps.sh cnblock off` | 撤销禁大陆 |
+| `bash vps.sh noping` | 禁 ping |
+| `bash vps.sh noping off` | 恢复回应 ping |
+
+`reinstall` 只接受下面这些完整写法，其余一律拒绝，防止被缩写参数绕过校验：
+
+| 参数 | 说明 |
+|---|---|
+| `--password 密码` | root 密码登录 |
+| `--ssh-key 公钥或公钥文件` | 公钥登录。只接受内联公钥或本地文件，不接受 URL |
+| `--ssh-port 端口` | 新系统的 SSH 端口 |
+| `--username 用户名` | 默认 root |
+| `--web-port 端口`、`--hold 值`、`--no-cloud-kernel` | 原样传给 bin456789/reinstall |
+
+可选的环境变量：
+
+| 变量 | 作用 |
+|---|---|
+| `F2B_DIRECT=1` | 确认 SSH 客户端直连本机（不经 frp、HAProxy、容器转发），命令行装防爆破时必须带 |
+| `F2B_ADMIN=1.2.3.4` | 把你自己的管理出口 IP 加进防爆破白名单 |
+| `SWAP_MB=2048` | 指定交换区大小（MB），默认按内存自动计算 |
+| `NO_COUNTDOWN=1` | 重装前不再等 5 秒倒计时 |
+
+---
+
+## 禁止中国大陆直连（cnblock）
+
+```bash
+bash vps.sh cnblock
+```
+
+- 数据来自 APNIC 官方分配表，包含 IPv4（约 8800 段）和 IPv6（约 2000 段）。数据明显偏少时，判定为下载不完整，不做改动。
+- **SSH 端口永远放行**，人在国内也能照常登录管理。
+- 只拦本机正在监听的服务端口，本机主动访问国内网站不受影响。
+- 白名单：在 `/etc/vps-oneclick/cnblock-allow.txt` 里每行写一个 IP 或 CIDR，然后重跑 `bash vps.sh cnblock`。
+- 开机自动加载，加载时机在网卡起来之前。数据不会自动更新，需要更新时手动重跑一次。
+- 只管本机服务。Docker 映射出来的端口走的是转发链，不在拦截范围内。
+
+## 备份与回滚
+
+除重装外，每次改动前，脚本都会把要改的文件和原来的状态备份到：
+
+```
+/root/vps-oneclick-bak/<时间>-<功能>-XXXX/
+    ├── 原文件……
+    └── 回滚说明.txt
+```
+
+`回滚说明.txt` 里的命令都带实际路径，复制就能执行，执行完会回到执行这一项之前的状态。例如：
+
+```
+vps.sh bbr 执行前的备份（2026-12-16 12:46:41）
+  原来不存在：/etc/sysctl.d/99-bbr.conf
+
+恢复到执行前：
+  rm -f /etc/sysctl.d/99-bbr.conf
+  sysctl -w net.core.default_qdisc=pfifo_fast net.ipv4.tcp_congestion_control=cubic
+```
+
+回滚按**执行前的真实状态**生成，比如：
+- fail2ban 原来是停着的，回滚后还是停着；
+- IPv6 按每个网卡原来的值恢复；
+- 时钟原来用的是 timesyncd，就换回 timesyncd；
+- XanMod 只卸掉本次新装的包。
+
+备份失败的项目一律跳过、不做改动，init 会在结尾列出被跳过的项目，并以退出码 1 结束。
+
+## 安全设计
+
+- **不锁死 SSH**：禁大陆永远放行 SSH 端口；禁用 IPv6 前会确认当前 SSH 不依赖 IPv6；防爆破会把你确认过的管理 IP 加进白名单。
+- **失败就还原**：规则加载失败、开机服务写入失败、回读核对不一致时，自动还原到执行前。
+- **同一时间只跑一个实例**，避免两个进程同时改配置互相覆盖。
+- **重装有保护**：参数白名单；公钥先校验再显示指纹；检测到 UEFI BootNext 或 GRUB 一次性启动项时直接取消；中途按 Ctrl+C 会自动撤销重装启动项。
+
+---
+
+## 常见问题
+
+**Q：命令行跑 init 时为什么不装防爆破？**
+A：如果 SSH 是经 frp、HAProxy、容器或另一台机器转发进来的，sshd 只能看到代理的地址。这时一旦封禁，就会把整个入口连同你自己一起封掉，而脚本没法自动判断是不是直连。确认是直连后加 `F2B_DIRECT=1` 即可。用菜单时会直接问你。
+
+**Q：把自己封了怎么办？**
+A：换一个出口 IP 登录，执行 `fail2ban-client status sshd` 查看被封的地址，再执行 `fail2ban-client set sshd unbanip <你的IP>` 解封。也可以等 1 小时自动解封。
+
+**Q：重装后连不上？**
+A：确认用的是重装时填写的 SSH 端口，用户名是 root。用了公钥的话，确认客户端加载的是对应的私钥。还连不上，就到服务商的 VNC 里看重装进度。
+
+**Q：怎么换回 Debian 自带内核？**
+A：打开 `/root/vps-oneclick-bak/` 下 `*-kernel-*` 目录里的 `回滚说明.txt`，照着执行，然后重启。
+
+**Q：怎么更新禁大陆的 IP 数据？**
+A：重跑 `bash vps.sh cnblock`。
+
+---
+
+## 致谢
+
+- 重装系统：[bin456789/reinstall](https://github.com/bin456789/reinstall)（王煎饼）
+- 内核：[XanMod](https://xanmod.org/)
+- 中国大陆 IP 数据：[APNIC](https://www.apnic.net/) 官方分配表
+
+## 免责声明
+
+重装会清空整块硬盘，请先备份数据。本脚本按现状提供，使用前请确认你清楚每一步在做什么，因使用产生的任何损失需自行承担。

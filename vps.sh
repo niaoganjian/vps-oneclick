@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键：重装 Debian 13 → 更新系统 → XanMod 内核(自动选 v1/v2/v3) → BBR+fq → 防爆破 → 时钟 → 交换区 → 可选禁用 IPv6
+# 一键：重装 Debian 13（bin456789/reinstall）→ 更新 → XanMod 内核 → BBR+fq → 防爆破 → 时钟 → 交换区 → 可选禁 IPv6/禁大陆/禁 ping
 #
 # 用法：
 #   bash vps.sh                                    # 交互菜单（逐项选择、手动输入密码/端口）
@@ -20,7 +20,12 @@ set -euo pipefail
 exec 9>/run/vps-oneclick.lock
 flock -n 9 || { echo "另一个 vps.sh 正在运行，请等它结束再执行（确认没有在跑：fuser -v /run/vps-oneclick.lock 查占用者）"; exit 1; }
 
-log() { echo -e "\033[32m==> $*\033[0m"; }
+VPS_VER=2026.12.16
+# 颜色只在终端里用：被管道/重定向到日志时不夹带控制字符
+if [ -t 1 ]; then C_G=$'\033[32m' C_Y=$'\033[33m' C_R=$'\033[31m' C_C=$'\033[36m' C_B=$'\033[1m' C_0=$'\033[0m'
+else C_G="" C_Y="" C_R="" C_C="" C_B="" C_0=""; fi
+log()  { printf '%s==> %s%s\n' "$C_G" "$*" "$C_0"; }
+warn() { printf '%s%s%s\n' "$C_Y" "⚠ $*" "$C_0"; }
 
 # 校验要交给安装器的公钥：它会成为唯一凭据（密码登录被关），残缺就永远登不上
 # 只接受内联公钥或本地文件；URL / github: 等远程来源无法预先校验，拒绝
@@ -82,7 +87,7 @@ do_reinstall() {
     trap - INT TERM HUP
     echo "未完成重启，撤销重装启动项…"
     if bash /root/reinstall.sh reset; then echo "已撤销，系统未改动"
-    else echo "⚠ 撤销失败！重启前务必手动执行：bash /root/reinstall.sh reset"; fi
+    else warn "撤销失败！重启前务必手动执行：bash /root/reinstall.sh reset"; fi
     exit 1
   }
   trap undo INT TERM HUP
@@ -147,7 +152,7 @@ $(bak_undo /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-
 执行前已装的内核包：$(dpkg-query -W -f='${Package} ' 'linux-image-*' 2>/dev/null || true)" \
     /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-archive-keyring.gpg &&
     { [ -z "$before" ] || printf '%s\n' "$before" > "$BAK_LAST/xanmod-before.txt"; } && touch "$BAK_LAST/xanmod-before.txt" ||
-    { INIT_SKIP+=" XanMod内核"; echo "⚠ 无法备份，跳过 XanMod 内核"; return 0; }
+    { INIT_SKIP+=" XanMod内核"; warn "无法备份，跳过 XanMod 内核"; return 0; }
   apt-get install -y gnupg wget ca-certificates
   install -d /etc/apt/keyrings
   wget -qO - https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o /etc/apt/keyrings/xanmod-archive-keyring.gpg
@@ -163,7 +168,7 @@ enable_bbr() {
   bak_save bbr "恢复到执行前：
 $(bak_undo /etc/sysctl.d/99-bbr.conf)
   sysctl -w net.core.default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo pfifo_fast) net.ipv4.tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)" \
-    /etc/sysctl.d/99-bbr.conf || { INIT_SKIP+=" BBR"; echo "⚠ 无法备份，跳过 BBR"; return 0; }
+    /etc/sysctl.d/99-bbr.conf || { INIT_SKIP+=" BBR"; warn "无法备份，跳过 BBR"; return 0; }
   cat > /etc/sysctl.d/99-bbr.conf <<'EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -295,7 +300,7 @@ v6_preflight() {
     log "$V6_WHY，禁用 IPv6 会失联，本轮改为不禁用"; NOV6=0
   fi
   if [ -f "$V6CONF" ] && [ "$NOV6" != 1 ] && v6_any_on; then
-    echo "⚠ 发现遗留的 $V6CONF，但仍有网卡开着 IPv6，本轮又不禁用（${V6_WHY:-未选择禁用}）。"
+    warn "发现遗留的 $V6CONF，但仍有网卡开着 IPv6，本轮又不禁用（${V6_WHY:-未选择禁用}）。"
     echo "  软件包升级可能重载它把 IPv6 关掉。不想禁用请先 rm $V6CONF；想禁用请改用 IPv4 登录后选 y / --disable-ipv6。已中止，未做改动。"
     exit 1
   fi
@@ -310,7 +315,7 @@ disable_ipv6() {
   local f bak tmp targets=() changed=() had_conf=0 ok=1 wrote=0
   # 独占的备份目录（同一秒内再跑一次也不会复用、互相覆盖备份）
   { mkdir -p "$BAK_ROOT" && chmod 700 "$BAK_ROOT" && bak=$(mktemp -d "$BAK_ROOT/$(date +%Y%m%d-%H%M%S)-ipv6-XXXX"); } ||
-    { echo "⚠ 创建备份目录失败，未做任何改动"; return 1; }
+    { warn "创建备份目录失败，未做任何改动"; return 1; }
   for f in /etc/network/interfaces /etc/network/interfaces.d/*; do
     [ -f "$f" ] && grep -qE '^\s*iface\s+\S+\s+inet6' "$f" && targets+=("$f")
   done
@@ -319,7 +324,7 @@ disable_ipv6() {
     if [ -L "$f" ]; then log "$f 是符号链接，为免改坏链接目标，不自动禁用 IPv6（未做任何改动），请手动处理"; rmdir "$bak" 2>/dev/null || true; return 0; fi
   done
   for f in "${targets[@]}"; do
-    if ! { mkdir -p "$bak${f%/*}" && cp -a "$f" "$bak$f"; }; then echo "⚠ 备份 $f 失败"; ok=0; break; fi
+    if ! { mkdir -p "$bak${f%/*}" && cp -a "$f" "$bak$f"; }; then warn "备份 $f 失败"; ok=0; break; fi
     # 临时文件放本轮独占的备份目录（不会撞已有文件，残留也不会被 interfaces.d 的 source 读进去）
     # 段落结束于下一条 ifupdown 顶层指令（另一个 inet6 iface 仍要注释）；source 行等照常保留
     if ! { tmp=$(mktemp "$bak/.new.XXXXXX") &&
@@ -327,16 +332,16 @@ disable_ipv6() {
          c && /^[[:space:]]*(iface|auto|allow-[^[:space:]]+|source|source-directory|mapping|rename|no-auto-down|no-scripts)([[:space:]]|$)/{c=0}
          { print (c ? "#" : "") $0 }' "$f" > "$tmp" &&
            chmod --reference="$f" "$tmp" && chown --reference="$f" "$tmp"; }; then
-      rm -f "${tmp:-}"; echo "⚠ 生成 $f 的新内容失败（原文件未动）"; ok=0; break
+      rm -f "${tmp:-}"; warn "生成 $f 的新内容失败（原文件未动）"; ok=0; break
     fi
     # 从这里起原文件可能被改动，才记入回滚清单（之前失败时原文件完好，回滚反而可能截断它）
     changed+=("$f")
-    if ! mv -f "$tmp" "$f"; then rm -f "$tmp"; echo "⚠ 替换 $f 失败"; ok=0; break; fi
+    if ! mv -f "$tmp" "$f"; then rm -f "$tmp"; warn "替换 $f 失败"; ok=0; break; fi
     log "已注释 $f 里的 inet6 段（备份在 $bak$f）"
   done
   if [ $ok = 1 ] && [ -f "$V6CONF" ]; then
     had_conf=1
-    { mkdir -p "$bak${V6CONF%/*}" && cp -a "$V6CONF" "$bak$V6CONF"; } || { echo "⚠ 备份 $V6CONF 失败"; ok=0; }
+    { mkdir -p "$bak${V6CONF%/*}" && cp -a "$V6CONF" "$bak$V6CONF"; } || { warn "备份 $V6CONF 失败"; ok=0; }
   fi
   # 记下各接口执行前的实际值，回滚按原值恢复（不一律改成 0）
   local v6orig="" pf
@@ -355,7 +360,7 @@ disable_ipv6() {
         printf '%s' "$v6orig"
         echo "  然后重启（或 systemctl restart networking）让网卡重新拿到 IPv6 地址"
       } > "$bak/回滚说明.txt" && grep -q '重新拿到 IPv6' "$bak/回滚说明.txt"; }; then
-      echo "⚠ 写回滚说明失败"; ok=0
+      warn "写回滚说明失败"; ok=0
     fi
   fi
   if [ $ok = 1 ]; then
@@ -370,7 +375,7 @@ disable_ipv6() {
     fi
   fi
   # 撤销本轮写下的持久配置，免得下次重启才突然生效
-  echo "⚠ 禁用 IPv6 未完成，撤销本轮修改…"
+  warn "禁用 IPv6 未完成，撤销本轮修改…"
   local rbad=0
   for f in "${changed[@]}"; do
     if cp -p "$bak$f" "$f" && cmp -s "$bak$f" "$f"; then echo "  已还原 $f"
@@ -420,7 +425,7 @@ $(bak_undo $F2B_CONF)
 $(f2b_state_undo)" $F2B_CONF || { F2B_FAIL=1; return 0; }
     printf '[sshd]\n# vps.sh：SSH 经本机代理/容器转入，本机按来源封禁会封掉整个入口，故关闭\nenabled = false\n' > $F2B_CONF
     if systemctl is-active -q fail2ban; then
-      systemctl restart fail2ban 2>/dev/null || { echo "⚠ fail2ban 重启失败，确认不了 sshd 封禁已关闭"; F2B_FAIL=1; }
+      systemctl restart fail2ban 2>/dev/null || { warn "fail2ban 重启失败，确认不了 sshd 封禁已关闭"; F2B_FAIL=1; }
       sleep 3
     fi
   fi
@@ -429,17 +434,17 @@ $(f2b_state_undo)" $F2B_CONF || { F2B_FAIL=1; return 0; }
   local d
   if ! command -v fail2ban-client >/dev/null; then return 0; fi
   if ! d=$(fail2ban-client -d 2>/dev/null); then
-    echo "⚠ 无法解析 fail2ban 合并后的配置，确认不了 sshd 封禁已关闭，请手动处理"; F2B_FAIL=1
+    warn "无法解析 fail2ban 合并后的配置，确认不了 sshd 封禁已关闭，请手动处理"; F2B_FAIL=1
   elif grep -qF "['add', 'sshd'" <<<"$d"; then
-    echo "⚠ 合并后的配置里 sshd jail 仍被启用（被更后加载的 /etc/fail2ban/jail.d/*.local 或 jail.local 覆盖），入口仍有被整体封死的风险，请手动处理"; F2B_FAIL=1
+    warn "合并后的配置里 sshd jail 仍被启用（被更后加载的 /etc/fail2ban/jail.d/*.local 或 jail.local 覆盖），入口仍有被整体封死的风险，请手动处理"; F2B_FAIL=1
   # 服务在跑：控制端点必须能应答且 jail 列表里没有 sshd（查询失败 ≠ 已停）
   elif systemctl is-active -q fail2ban && ! fail2ban-client status 2>/dev/null | grep -q "Jail list:"; then
-    echo "⚠ fail2ban 控制端点无应答，确认不了 sshd 封禁已停，请手动处理"; F2B_FAIL=1
+    warn "fail2ban 控制端点无应答，确认不了 sshd 封禁已停，请手动处理"; F2B_FAIL=1
   elif fail2ban-client status 2>/dev/null | grep "Jail list:" | grep -qw sshd; then
-    echo "⚠ sshd 封禁仍在运行，入口仍有被整体封死的风险，请手动处理"; F2B_FAIL=1
+    warn "sshd 封禁仍在运行，入口仍有被整体封死的风险，请手动处理"; F2B_FAIL=1
   # 内核里不能残留 sshd 封禁集合（服务异常退出时规则可能留着，继续封整个入口）
   elif nft list ruleset 2>/dev/null | grep -qE "addr6?-set-sshd"; then
-    echo "⚠ nftables 里仍有 sshd 封禁规则残留（f2b-table），请手动处理：nft delete table inet f2b-table"; F2B_FAIL=1
+    warn "nftables 里仍有 sshd 封禁规则残留（f2b-table），请手动处理：nft delete table inet f2b-table"; F2B_FAIL=1
   elif [ "${F2B_FAIL:-0}" = 1 ]; then :   # 重启失败已在上面报过
   else
     echo "  已关闭本机 sshd 封禁（jail.d/vps-oneclick.local 写入 enabled = false，已核实生效）"
@@ -452,15 +457,15 @@ setup_fail2ban() {
   # 必须用 .local：jail.d/*.conf 按文件名排序读取，"99-…" 排在 Debian 的 defaults-debian.conf 之前，
   # 会被它的 enabled/journalmatch 覆盖；jail.d/*.local 在所有 .conf 之后读取，才能真正生效
   ports=$(sshd_ports)
-  [ -n "$ports" ] || { echo "⚠ 识别不到 sshd 实际监听端口，为免封错端口，跳过防爆破"; F2B_FAIL=1; return 0; }
+  [ -n "$ports" ] || { warn "识别不到 sshd 实际监听端口，为免封错端口，跳过防爆破"; F2B_FAIL=1; return 0; }
   # SSH 经共享代理/容器转入：所有失败都记在代理地址上，封它 = 把整个入口（包括你自己）封掉 → 不启用
   local pxy; ssh_via_local_proxy && pxy=0 || pxy=$?
   if [ $pxy = 2 ]; then
-    echo "⚠ 查不清 SSH 是否经本机代理（连接或本机地址查询失败），本轮不启用防爆破；原有 fail2ban 配置保持不动"
+    warn "查不清 SSH 是否经本机代理（连接或本机地址查询失败），本轮不启用防爆破；原有 fail2ban 配置保持不动"
     F2B_FAIL=1; return 0
   fi
   if [ $pxy = 0 ]; then
-    echo "⚠ 当前 SSH 经本机代理或容器转入，sshd 只能看到代理地址，启用封禁会把整个入口连同你自己一起封掉；"
+    warn "当前 SSH 经本机代理或容器转入，sshd 只能看到代理地址，启用封禁会把整个入口连同你自己一起封掉；"
     echo "  已跳过 SSH 防爆破，请在能看到真实客户端 IP 的公网入口（代理那一层）做限速/封禁"
     f2b_disable_sshd
     F2B_FAIL=1; return 0
@@ -468,7 +473,7 @@ setup_fail2ban() {
   # 经另一台机器上的代理（HAProxy 等）转发时，sshd 看到的是代理机地址，脚本无从自动识别：
   # 必须由管理员确认「客户端直连本机，sshd 能看到各自的真实来源」才启用按来源封禁
   if [ "${F2B_DIRECT:-0}" != 1 ]; then
-    echo "⚠ 未确认 SSH 公网入口是直连本机（可能经 frp/HAProxy/容器/另一台机器转发，sshd 只看到代理地址），为免把整个入口封死，跳过防爆破"
+    warn "未确认 SSH 公网入口是直连本机（可能经 frp/HAProxy/容器/另一台机器转发，sshd 只看到代理地址），为免把整个入口封死，跳过防爆破"
     echo "  确认是直连时：在菜单里选「是」，或执行 F2B_DIRECT=1 bash vps.sh fail2ban"
     F2B_FAIL=1; return 0
   fi
@@ -510,10 +515,10 @@ EOF
   local i; for i in 1 2 3 4 5 6 7 8 9 10; do fail2ban-client status sshd >/dev/null 2>&1 && break; sleep 1; done
   # 经 frp 等本机代理进来的 SSH，来源都是 127.0.0.1（在白名单里），本机 fail2ban 封不到
   if pgrep -x frpc >/dev/null 2>&1 || ssh_via_local_proxy; then
-    echo "⚠ 检测到 SSH 经本机代理（frp/HAProxy 等）接入：这类连接来源都是本机地址，本机 fail2ban 封不到，请在代理的公网入口做防护"
+    warn "检测到 SSH 经本机代理（frp/HAProxy 等）接入：这类连接来源都是本机地址，本机 fail2ban 封不到，请在代理的公网入口做防护"
   fi
   if ! fail2ban-client status sshd >/dev/null 2>&1; then
-    echo "⚠ fail2ban 未正常工作，请查看：journalctl -u fail2ban"; F2B_FAIL=1; return 0
+    warn "fail2ban 未正常工作，请查看：journalctl -u fail2ban"; F2B_FAIL=1; return 0
   fi
   # 自检：用保留测试地址真封一次，确认测试地址进了集合、且 input 链上有引用该集合并覆盖每个 SSH 端口的规则
   # （宿主机禁止改 nftables、旧 jail.local 改了 port、nftables-common.local 把链挂到 forward 时，jail 都显示"正常"却封不住）
@@ -529,7 +534,7 @@ EOF
   # shellcheck disable=SC2086
   hit=$(journalctl -q --since=-7d -o cat $jm 2>/dev/null | grep -cE "$fp" || true)
   if [ -z "$jm" ] || { [ "${total:-0}" -gt 0 ] && [ "${hit:-0}" -lt "$total" ]; }; then
-    echo "⚠ sshd jail 实际生效的日志匹配（${jm:-读不到}）只能匹配到近 7 天 ${total:-0} 条 SSH 登录失败中的 ${hit:-0} 条，真实爆破会漏计；请检查 /etc/fail2ban/ 下的覆盖配置"
+    warn "sshd jail 实际生效的日志匹配（${jm:-读不到}）只能匹配到近 7 天 ${total:-0} 条 SSH 登录失败中的 ${hit:-0} 条，真实爆破会漏计；请检查 /etc/fail2ban/ 下的覆盖配置"
     F2B_FAIL=1; return 0
   fi
   [ "${total:-0}" -gt 0 ] || echo "（日志里还没有 SSH 登录失败记录，日志匹配暂无法用真实数据验证）"
@@ -537,11 +542,11 @@ EOF
   # ——验证的是合并后实际生效的全部规则（jail.local 改 failregex、filter.d/sshd.local 等覆盖都包含在内）
   f2b_e2e "$ports" && rc=0 || rc=$?
   if [ $rc = 1 ]; then
-    echo "⚠ 真实登录失败没有被正在运行的 sshd jail 计数（日志匹配或过滤规则被覆盖），真实爆破不会被封；请检查 /etc/fail2ban/ 下的覆盖配置"
+    warn "真实登录失败没有被正在运行的 sshd jail 计数（日志匹配或过滤规则被覆盖），真实爆破不会被封；请检查 /etc/fail2ban/ 下的覆盖配置"
     F2B_FAIL=1; return 0
   elif [ $rc != 0 ]; then
     # 探测没跑成（如纯 IPv6 主机）：过滤规则是否真能识别失败未知，不能报「工作中」
-    echo "⚠ fail2ban 已启用，但真实登录失败能否被识别未验证（见上），请手动确认：fail2ban-client status sshd"
+    warn "fail2ban 已启用，但真实登录失败能否被识别未验证（见上），请手动确认：fail2ban-client status sshd"
     F2B_FAIL=1; return 0
   fi
   # set -e 下函数返回非零会直接退出脚本，必须用 && || 接住返回码
@@ -558,7 +563,7 @@ EOF
        echo "  疑似把自己封了（连上即断、拿不到 SSH 标识）：从别的出口登录本机，先 fail2ban-client status sshd 核对被封的是你的出口 IP，"
        echo "  再 fail2ban-client set sshd unbanip <该IP>；或等封禁到期自动解封" ;;
     2) F2B_FAIL=1 ;;   # 原因已在自检里说明
-    *) echo "⚠ fail2ban 运行中但封禁自检失败，实际封不了；请查看 journalctl -u fail2ban 与 /etc/fail2ban/ 下的覆盖配置"; F2B_FAIL=1 ;;
+    *) warn "fail2ban 运行中但封禁自检失败，实际封不了；请查看 journalctl -u fail2ban 与 /etc/fail2ban/ 下的覆盖配置"; F2B_FAIL=1 ;;
   esac
 }
 
@@ -611,10 +616,10 @@ f2b_selftest() {
   rules=$(nft list ruleset 2>/dev/null | awk -v s="@$set" '/^table /{tbl=$3} /^[[:space:]]*chain /{chn=$2; hook=""} /hook input/{hook="input"}
       tbl=="f2b-table" && chn=="f2b-chain" && hook=="input" && index($0,s) && /tcp dport/ && /(reject|drop)/' || true)
   fail2ban-client set sshd unbanip "$t" >/dev/null 2>&1 || true
-  [ $in = 1 ] || { echo "⚠ 测试地址 $t 没能进入封禁集合 $set（nftables 规则没写进去，或该地址族未被封禁）"; return 1; }
+  [ $in = 1 ] || { warn "测试地址 $t 没能进入封禁集合 $set（nftables 规则没写进去，或该地址族未被封禁）"; return 1; }
   for p in ${ports//,/ }; do grep -qE "tcp dport (\{ )?([0-9]+, )*$p([,} ]|$)" <<<"$rules" || miss+=" $p"; done
   [ -z "$miss" ] && return 0
-  echo "⚠ input 链上会拒绝/丢弃的封禁规则（$set）没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local / nftables-common.local 等配置覆盖了 port、协议、挂链/链名或地址族，请检查 /etc/fail2ban/）"
+  warn "input 链上会拒绝/丢弃的封禁规则（$set）没有覆盖 SSH 实际端口:$miss（可能被旧的 jail.local / nftables-common.local 等配置覆盖了 port、协议、挂链/链名或地址族，请检查 /etc/fail2ban/）"
   return 2
 }
 
@@ -648,7 +653,7 @@ setup_clock() {
   systemctl $(systemctl is-active -q chrony && echo restart || echo stop) chrony
   systemctl $(systemctl is-enabled -q chrony && echo enable || echo disable) chrony"
   fi
-  bak_save clock "$undo" || { INIT_SKIP+=" 时钟"; echo "⚠ 无法备份，跳过时钟"; return 0; }
+  bak_save clock "$undo" || { INIT_SKIP+=" 时钟"; warn "无法备份，跳过时钟"; return 0; }
   timedatectl set-timezone Asia/Shanghai || true
   if [ $custom = 1 ]; then
     log "timesyncd 配置了自定义时间源，保留它不替换；已设时区 Asia/Shanghai"
@@ -656,7 +661,7 @@ setup_clock() {
     if systemctl is-active -q chrony || systemctl is-active -q systemd-timesyncd; then return 0; fi
     if systemctl enable --now systemd-timesyncd >/dev/null 2>&1 && systemctl is-active -q systemd-timesyncd; then
       log "已按原配置启动 systemd-timesyncd"
-    else CLOCK_FAIL=1; CLOCK_NOSYNC=1; echo "⚠ 有自定义时间源配置，但没有任何校时服务在运行，也启动不了 timesyncd"; fi
+    else CLOCK_FAIL=1; CLOCK_NOSYNC=1; warn "有自定义时间源配置，但没有任何校时服务在运行，也启动不了 timesyncd"; fi
     return 0
   fi
   # 原来就装着 chrony（可能配了内网源）：同步慢只告警，绝不回退——装 timesyncd 会把它连配置一起卸掉
@@ -665,16 +670,16 @@ setup_clock() {
   log "安装 chrony 并设置时区 Asia/Shanghai"
   # 安装 chrony 会顺带卸掉 timesyncd：中途失败也要把校时服务恢复回来
   if ! apt-get install -y chrony; then
-    if [ $had_chrony = 1 ]; then CLOCK_FAIL=1; CLOCK_KEPT=1; echo "⚠ chrony 更新失败（本机原有 chrony，保留不动）"; return 0; fi
-    echo "⚠ chrony 安装失败"; clock_fallback; return 0
+    if [ $had_chrony = 1 ]; then CLOCK_FAIL=1; CLOCK_KEPT=1; warn "chrony 更新失败（本机原有 chrony，保留不动）"; return 0; fi
+    warn "chrony 安装失败"; clock_fallback; return 0
   fi
   systemctl enable chrony >/dev/null 2>&1 || true
   systemctl restart chrony || true
   # 最多等 30 秒；同步不上就换回 timesyncd，别让机器处于没人校时的状态
   if chronyc -n waitsync 6 0.5 0 5 >/dev/null 2>&1; then log "时间已同步：$(date '+%F %T %Z')"
   elif [ $had_chrony = 1 ]; then
-    CLOCK_FAIL=1; CLOCK_KEPT=1; echo "⚠ chrony 30 秒内未同步（chrony 是本机原有的，保留不动；稍后用 chronyc tracking 查看）"
-  else echo "⚠ chrony 30 秒内未同步"; clock_fallback; fi
+    CLOCK_FAIL=1; CLOCK_KEPT=1; warn "chrony 30 秒内未同步（chrony 是本机原有的，保留不动；稍后用 chronyc tracking 查看）"
+  else warn "chrony 30 秒内未同步"; clock_fallback; fi
 }
 # 回退到 systemd-timesyncd，并确认它真的在运行
 clock_fallback() {
@@ -682,7 +687,7 @@ clock_fallback() {
   echo "回退到 systemd-timesyncd…"
   if apt-get install -y systemd-timesyncd && systemctl enable --now systemd-timesyncd && systemctl is-active -q systemd-timesyncd; then
     echo "已回退到 systemd-timesyncd"
-  else CLOCK_NOSYNC=1; echo "⚠ 回退 timesyncd 也失败了，当前没有校时服务；请手动执行：apt-get install -y systemd-timesyncd"; fi
+  else CLOCK_NOSYNC=1; warn "回退 timesyncd 也失败了，当前没有校时服务；请手动执行：apt-get install -y systemd-timesyncd"; fi
 }
 
 # 交换区：建 /swapfile，写入 fstab 开机挂载
@@ -706,22 +711,22 @@ swap_fstab() {
   fi
   # 已登记成 noauto：是有意不开机挂载，保留原配置不追加重复行，但不能报「重启后保持」
   if awk -v f="$SWAPFILE" '$1==f && $3=="swap"{h=1} END{exit !h}' /etc/fstab 2>/dev/null; then
-    echo "⚠ /etc/fstab 里 $SWAPFILE 登记为 noauto，已保留原配置，重启后不会自动挂载"; return 1
+    warn "/etc/fstab 里 $SWAPFILE 登记为 noauto，已保留原配置，重启后不会自动挂载"; return 1
   fi
-  bk=$(mktemp /etc/.fstab-vps-bak.XXXXXX) && cp -p /etc/fstab "$bk" || { rm -f "${bk:-}"; echo "⚠ 备份 /etc/fstab 失败，未登记交换区，重启后不会自动挂载"; return 1; }
+  bk=$(mktemp /etc/.fstab-vps-bak.XXXXXX) && cp -p /etc/fstab "$bk" || { rm -f "${bk:-}"; warn "备份 /etc/fstab 失败，未登记交换区，重启后不会自动挂载"; return 1; }
   if { [ ! -s /etc/fstab ] || [ -z "$(tail -c1 /etc/fstab)" ] || echo >> /etc/fstab; } &&
      printf '%s none swap sw 0 0\n' "$SWAPFILE" >> /etc/fstab && swap_in_fstab; then
     rm -f "$bk"; return 0
   fi
-  if cp -p "$bk" /etc/fstab; then rm -f "$bk"; else echo "⚠ 还原 /etc/fstab 失败，原文件备份在 $bk"; fi
-  echo "⚠ 写入 /etc/fstab 失败：交换区本次已启用，但重启后不会自动挂载（修好后重跑 bash vps.sh swap 会补登记）"
+  if cp -p "$bk" /etc/fstab; then rm -f "$bk"; else warn "还原 /etc/fstab 失败，原文件备份在 $bk"; fi
+  warn "写入 /etc/fstab 失败：交换区本次已启用，但重启后不会自动挂载（修好后重跑 bash vps.sh swap 会补登记）"
   return 1
 }
 setup_swap() {
   local mb=${SWAP_MB:-$(swap_auto_mb)} avail cur
   # 只查一次：查询失败不能当成「没有交换区」去新建，也不能当成「已登记」跳过
   if ! cur=$(swapon --noheadings --show=NAME,SIZE 2>/dev/null); then
-    echo "⚠ 查询现有交换区失败（swapon），为免重复创建或漏登记，本次不改动"; SWAP_FAIL=1; return 0
+    warn "查询现有交换区失败（swapon），为免重复创建或漏登记，本次不改动"; SWAP_FAIL=1; return 0
   fi
   local names; names=$(awk '{print $1}' <<<"$cur"); cur=$(printf %s "$cur" | tr -s ' \n' ' ')   # 不用 <<<：它会补换行，空结果也变成一个空格
   if [ -n "$names" ]; then
@@ -729,7 +734,7 @@ setup_swap() {
     # 只有显式 bash vps.sh swap / 菜单 7 才补登记；init 不改动原有配置，只提示
     if grep -qxF "$SWAPFILE" <<<"$names" && ! swap_in_fstab; then
       if [ "${SWAP_REPAIR:-0}" != 1 ]; then
-        echo "⚠ $SWAPFILE 在用，但 /etc/fstab 里没有开机自动挂载的登记（未登记或为 noauto），本次不改动；需要持久化请执行 bash vps.sh swap"
+        warn "$SWAPFILE 在用，但 /etc/fstab 里没有开机自动挂载的登记（未登记或为 noauto），本次不改动；需要持久化请执行 bash vps.sh swap"
       elif swap_fstab; then log "已把在用的 $SWAPFILE 补登记到 /etc/fstab（重启后保持）"; return 0
       else SWAP_FAIL=1; return 0; fi
     fi
@@ -737,15 +742,15 @@ setup_swap() {
   fi
   # 统一按十进制（前导零在 $(( )) 里会被当八进制，和 dd 的理解不一致）；上限 1T 防手误
   if [[ $mb =~ ^[0-9]{1,7}$ ]]; then mb=$((10#$mb)); else mb=0; fi
-  if [ "$mb" -lt 128 ]; then echo "⚠ SWAP_MB 必须是 128~9999999 的整数（单位 MB），跳过交换区"; SWAP_FAIL=1; return 0; fi
+  if [ "$mb" -lt 128 ]; then warn "SWAP_MB 必须是 128~9999999 的整数（单位 MB），跳过交换区"; SWAP_FAIL=1; return 0; fi
   if [ -e "$SWAPFILE" ] || [ -L "$SWAPFILE" ]; then
-    echo "⚠ $SWAPFILE 已存在但未启用，为免覆盖已有文件，跳过；确认没用就删掉后重跑 bash vps.sh swap"; SWAP_FAIL=1; return 0
+    warn "$SWAPFILE 已存在但未启用，为免覆盖已有文件，跳过；确认没用就删掉后重跑 bash vps.sh swap"; SWAP_FAIL=1; return 0
   fi
   # btrfs 上普通交换文件会被拒（需 nocow 等专门处理），不在这里折腾
-  if [ "$(stat -f -c %T / 2>/dev/null)" = btrfs ]; then echo "⚠ 根分区是 btrfs，跳过交换区（需手动用 btrfs filesystem mkswapfile）"; SWAP_FAIL=1; return 0; fi
+  if [ "$(stat -f -c %T / 2>/dev/null)" = btrfs ]; then warn "根分区是 btrfs，跳过交换区（需手动用 btrfs filesystem mkswapfile）"; SWAP_FAIL=1; return 0; fi
   avail=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}')
   if ! [[ ${avail:-} =~ ^[0-9]+$ ]] || [ "$avail" -lt $((mb + 1024)) ]; then
-    echo "⚠ 根分区剩余 ${avail:-未知}MB，放 ${mb}MB 交换文件后不足 1G 余量，跳过"; SWAP_FAIL=1; return 0
+    warn "根分区剩余 ${avail:-未知}MB，放 ${mb}MB 交换文件后不足 1G 余量，跳过"; SWAP_FAIL=1; return 0
   fi
   log "创建 ${mb}MB 交换文件 $SWAPFILE"
   bak_save swap "撤销本次建的交换区：
@@ -757,7 +762,7 @@ setup_swap() {
   if ! { (umask 077; dd if=/dev/zero of="$SWAPFILE" bs=1M count="$mb" status=none) &&
          chmod 600 "$SWAPFILE" && mkswap -q "$SWAPFILE" && swapon "$SWAPFILE"; }; then
     swapoff "$SWAPFILE" 2>/dev/null || true; rm -f "$SWAPFILE"
-    echo "⚠ 创建交换文件失败，已清理"; SWAP_FAIL=1; return 0
+    warn "创建交换文件失败，已清理"; SWAP_FAIL=1; return 0
   fi
   if ! swap_fstab; then SWAP_FAIL=1; return 0; fi   # 原因已由 swap_fstab 打印
   log "交换区已启用：$(swapon --noheadings --show=NAME,SIZE | tr -s ' \n' ' ')（已写入 /etc/fstab，重启后保持）"
@@ -771,15 +776,15 @@ BAK_ROOT=/root/vps-oneclick-bak
 bak_save() {
   local name=$1 note=$2 d f; shift 2
   # 符号链接：备份只能存下链接本身，后续写入落在链接目标上，回滚恢复不了原内容 → 本项不改
-  for f; do if [ -L "$f" ]; then echo "⚠ $f 是符号链接，备份存不下它指向的内容，为免改坏，本项跳过（未改动）"; return 1; fi; done
+  for f; do if [ -L "$f" ]; then warn "$f 是符号链接，备份存不下它指向的内容，为免改坏，本项跳过（未改动）"; return 1; fi; done
   # mktemp 保证唯一：同一秒内连跑两次也不会覆盖前一次的备份
   mkdir -p "$BAK_ROOT" && chmod 700 "$BAK_ROOT" && d=$(mktemp -d "$BAK_ROOT/$(date +%Y%m%d-%H%M%S)-$name-XXXX") ||
-    { echo "⚠ 建备份目录失败（$BAK_ROOT），未改动"; return 1; }
+    { warn "建备份目录失败（$BAK_ROOT），未改动"; return 1; }
   note=${note//"$BAK_ROOT/<本目录>"/$d}   # 说明里的占位换成实际目录，复制即可用
   {
     echo "vps.sh $name 执行前的备份（$(date '+%F %T')）"
     for f; do
-      if [ -e "$f" ] || [ -L "$f" ]; then cp -a "$f" "$d/" || { echo "⚠ 备份 $f 失败，未改动" >&2; return 1; }; echo "  已备份：$f"
+      if [ -e "$f" ] || [ -L "$f" ]; then cp -a "$f" "$d/" || { warn "备份 $f 失败，未改动" >&2; return 1; }; echo "  已备份：$f"
       else echo "  原来不存在：$f"; fi
     done
     echo; echo "$note"
@@ -825,26 +830,26 @@ setup_cnblock() {
   local ssh pxy tmp n4 n6 tcp udp a4="" a6="" old="" e
   if ! command -v nft >/dev/null; then
     log "安装 nftables"
-    apt-get update && apt-get install -y nftables || { echo "⚠ 安装 nftables 失败，未启用禁大陆"; return 1; }
+    apt-get update && apt-get install -y nftables || { warn "安装 nftables 失败，未启用禁大陆"; return 1; }
   fi
   ssh=$(sshd_ports)
-  [ -n "$ssh" ] || { echo "⚠ 识别不到 sshd 实际监听端口，为免把自己锁在外面，未启用禁大陆"; return 1; }
+  [ -n "$ssh" ] || { warn "识别不到 sshd 实际监听端口，为免把自己锁在外面，未启用禁大陆"; return 1; }
   # SSH 经本机代理/容器转入时，公网入口是代理端口：它会被当成服务端口封掉 → 国内管理员连不上
   ssh_via_local_proxy && pxy=0 || pxy=$?
   case $pxy in
-    0) echo "⚠ 当前 SSH 经本机代理/容器转入，启用后国内可能连不上入口，未启用禁大陆"; return 1 ;;
-    2) echo "⚠ 查不清当前 SSH 是否经本机代理转入，为免锁死，未启用禁大陆"; return 1 ;;
+    0) warn "当前 SSH 经本机代理/容器转入，启用后国内可能连不上入口，未启用禁大陆"; return 1 ;;
+    2) warn "查不清当前 SSH 是否经本机代理转入，为免锁死，未启用禁大陆"; return 1 ;;
   esac
   tmp=$(mktemp -d)
   log "下载 APNIC 分配表"
-  if ! curl -fsSL --max-time 120 -o "$tmp/apnic" "$CNB_SRC"; then rm -rf "$tmp"; echo "⚠ 下载 APNIC 数据失败，未改动"; return 1; fi
+  if ! curl -fsSL --max-time 120 -o "$tmp/apnic" "$CNB_SRC"; then rm -rf "$tmp"; warn "下载 APNIC 数据失败，未改动"; return 1; fi
   # IPv4 给的是「起始地址+数量」，换成 a.b.c.d-e.f.g.h 区间（nft 区间集合直接认，不用 python 拆 CIDR）
   awk -F'|' '$1=="apnic" && $2=="CN" && $3=="ipv4" {split($4,o,"."); s=((o[1]*256+o[2])*256+o[3])*256+o[4]; e=s+$5-1
     printf "%s-%d.%d.%d.%d\n", $4, int(e/16777216), int(e/65536)%256, int(e/256)%256, e%256}' "$tmp/apnic" > "$tmp/v4"
   awk -F'|' '$1=="apnic" && $2=="CN" && $3=="ipv6" {print $4 "/" $5}' "$tmp/apnic" > "$tmp/v6"
   n4=$(wc -l < "$tmp/v4"); n6=$(wc -l < "$tmp/v6")
   # 正常 CN IPv4 约 8000~9000 段、IPv6 约 3000 段；明显偏少 = 下载残缺，宁可不动
-  if [ "$n4" -lt 5000 ] || [ "$n6" -lt 1000 ]; then rm -rf "$tmp"; echo "⚠ APNIC 数据异常（IPv4 $n4 段 / IPv6 $n6 段），未改动"; return 1; fi
+  if [ "$n4" -lt 5000 ] || [ "$n6" -lt 1000 ]; then rm -rf "$tmp"; warn "APNIC 数据异常（IPv4 $n4 段 / IPv6 $n6 段），未改动"; return 1; fi
   mkdir -p "$CNB_DIR"
   [ -f "$CNB_ALLOW" ] || printf '# 放行直连本机的大陆地址：每行一个 IP 或 CIDR（IPv4/IPv6 均可），改完重跑 bash vps.sh cnblock\n' > "$CNB_ALLOW"
   for e in $(sed 's/#.*//' "$CNB_ALLOW"); do if [[ $e == *:* ]]; then a6+="${a6:+, }$e"; else a4+="${a4:+, }$e"; fi; done
@@ -880,7 +885,7 @@ setup_cnblock() {
     echo '}'
   } > "$tmp/new.nft"
   if ! e=$(nft -c -f "$tmp/new.nft" 2>&1); then
-    rm -rf "$tmp"; echo "⚠ 生成的规则未通过 nft 预检（白名单 $CNB_ALLOW 里有写错的地址？），未改动："; echo "$e" | head -3; return 1
+    rm -rf "$tmp"; warn "生成的规则未通过 nft 预检（白名单 $CNB_ALLOW 里有写错的地址？），未改动："; echo "$e" | head -3; return 1
   fi
   # 记下原状态，任何一步失败都还原：原规则文件、原服务单元、原来是否启用
   [ -f "$CNB_NFT" ] && cp -p "$CNB_NFT" "$tmp/old.nft" && old=1
@@ -902,8 +907,8 @@ setup_cnblock() {
   bak_save cnblock "$undo
 白名单：编辑 $CNB_ALLOW 后重跑 bash vps.sh cnblock" "$CNB_NFT" "$CNB_UNIT" "$CNB_ALLOW" || { rm -rf "$tmp"; return 1; }
   cnb_restore() {
-    if [ -n "$old" ]; then cp -p "$tmp/old.nft" "$CNB_NFT" && nft -f "$CNB_NFT" 2>/dev/null || echo "⚠ 还原原规则失败，请检查 $CNB_NFT"
-    else rm -f "$CNB_NFT"; ! cnb_active || nft delete table inet vps_cnblock || echo "⚠ 删除本次加载的规则失败：nft delete table inet vps_cnblock"; fi
+    if [ -n "$old" ]; then cp -p "$tmp/old.nft" "$CNB_NFT" && nft -f "$CNB_NFT" 2>/dev/null || warn "还原原规则失败，请检查 $CNB_NFT"
+    else rm -f "$CNB_NFT"; ! cnb_active || nft delete table inet vps_cnblock || warn "删除本次加载的规则失败：nft delete table inet vps_cnblock"; fi
     # 先 disable 再删/换单元文件：单元文件先删了，disable 就清不掉 sysinit.target.wants 里的自启链接
     systemctl disable -q vps-cnblock 2>/dev/null || true
     if [ -f "$tmp/old.unit" ]; then cp -p "$tmp/old.unit" "$CNB_UNIT"; else rm -f "$CNB_UNIT"; fi
@@ -912,16 +917,16 @@ setup_cnblock() {
     rm -rf "$tmp"
   }
   if ! { install -m 644 "$tmp/new.nft" "$CNB_NFT" && nft -f "$CNB_NFT"; }; then
-    cnb_restore; echo "⚠ 加载规则失败，已还原原状态"; return 1
+    cnb_restore; warn "加载规则失败，已还原原状态"; return 1
   fi
   if ! { cnb_unit_text > "$CNB_UNIT" && systemctl daemon-reload && systemctl enable -q vps-cnblock; }; then
-    cnb_restore; echo "⚠ 写入/启用开机服务失败，已还原原状态（不能只即时生效、重启后却丢失）"; return 1
+    cnb_restore; warn "写入/启用开机服务失败，已还原原状态（不能只即时生效、重启后却丢失）"; return 1
   fi
   # 回读核对：表在、SSH 放行规则在、开机服务已启用
   # 先存进变量再 grep：管道里 grep -q 提前退出会让 nft 收到 SIGPIPE，pipefail 下整条判失败
   local chain; chain=$(nft list chain inet vps_cnblock input 2>/dev/null) || chain=""
   if ! grep -qE "tcp dport (\{ )?${ssh//,/, }( \})? accept" <<<"$chain" || ! systemctl is-enabled -q vps-cnblock; then
-    cnb_restore; echo "⚠ 回读核对失败（SSH 放行规则或开机服务不对），已还原原状态"; return 1
+    cnb_restore; warn "回读核对失败（SSH 放行规则或开机服务不对），已还原原状态"; return 1
   fi
   rm -rf "$tmp"
   log "已禁止中国大陆直连：IPv4 $n4 段 / IPv6 $n6 段；SSH 端口 $ssh 放行；服务端口 tcp:${tcp:-无} udp:${udp:-无}（重启后保持）"
@@ -931,7 +936,7 @@ setup_cnblock() {
 cnblock_off() {
   local bad=0
   # 查不了规则集就不能把「查询失败」当成「表不存在」去报撤销成功
-  if command -v nft >/dev/null && ! nft list tables >/dev/null 2>&1; then echo "⚠ 无法查询 nftables 规则集，未撤销"; return 1; fi
+  if command -v nft >/dev/null && ! nft list tables >/dev/null 2>&1; then warn "无法查询 nftables 规则集，未撤销"; return 1; fi
   if [ -e "$CNB_NFT" ] || [ -e "$CNB_UNIT" ]; then
     bak_save cnblock-off "恢复撤销前的禁大陆：
   cp -p $BAK_ROOT/<本目录>/cnblock.nft $CNB_NFT && nft -f $CNB_NFT
@@ -942,7 +947,7 @@ cnblock_off() {
   rm -f "$CNB_UNIT" "$CNB_NFT"; systemctl daemon-reload || bad=1
   if cnb_active; then nft delete table inet vps_cnblock || bad=1; fi
   if [ $bad = 0 ] && ! cnb_active && [ ! -e "$CNB_UNIT" ]; then log "已撤销禁大陆（白名单 $CNB_ALLOW 保留）"
-  else echo "⚠ 撤销未完全成功，请检查：nft list table inet vps_cnblock / $CNB_UNIT"; return 1; fi
+  else warn "撤销未完全成功，请检查：nft list table inet vps_cnblock / $CNB_UNIT"; return 1; fi
 }
 do_cnblock() {
   # 不能写成 setup_cnblock || exit 1：|| 左侧的函数体内 set -e 整体失效；失败时 return 1 会在这里按 set -e 退出
@@ -977,7 +982,7 @@ do_noping() {
     v=$(sysctl -n "$k" 2>/dev/null) || { bad=1; continue; }
     [ "$v" = "$([ "${1:-}" = off ] && echo 0 || echo 1)" ] || bad=1
   done
-  [ $bad = 0 ] || { echo "⚠ 设置未完全生效，请检查：sysctl $(noping_keys | paste -sd' ')"; exit 1; }
+  [ $bad = 0 ] || { warn "设置未完全生效，请检查：sysctl $(noping_keys | paste -sd' ')"; exit 1; }
   if [ "${1:-}" = off ]; then log "已恢复回应 ping"; else log "已禁 ping（即时生效，重启后保持）；撤销 bash vps.sh noping off"; fi
 }
 
@@ -988,7 +993,7 @@ do_ipv6() {
   disable_ipv6
   if [ "$V6_DONE" != 1 ]; then
     if [ -f "$V6CONF" ] && v6_any_on; then
-      echo "⚠ 本轮未禁用，但有遗留的 $V6CONF：下次重启或软件包重载 sysctl 时会生效。不想禁用请 rm $V6CONF"
+      warn "本轮未禁用，但有遗留的 $V6CONF：下次重启或软件包重载 sysctl 时会生效。不想禁用请 rm $V6CONF"
     fi
     exit 1
   fi
@@ -1021,9 +1026,9 @@ do_init() {
 $([ $TOOLS = 1 ] && [ -n "$miss" ] && echo "撤销本次新装的常用工具：apt-get remove -y$miss" || echo "常用工具：执行前均已安装或本次未选，无需撤销")"; then
       # 清单是升级前唯一的版本记录：写不成功就不升级
       if ! { dpkg-query -W > "$BAK_LAST/packages-before.txt" 2>/dev/null && [ -s "$BAK_LAST/packages-before.txt" ]; }; then
-        UPG=0 TOOLS=0; INIT_SKIP+=" 系统更新/常用工具"; echo "⚠ 软件包清单写入失败，跳过系统更新与常用工具"
+        UPG=0 TOOLS=0; INIT_SKIP+=" 系统更新/常用工具"; warn "软件包清单写入失败，跳过系统更新与常用工具"
       fi
-    else UPG=0 TOOLS=0; INIT_SKIP+=" 系统更新/常用工具"; echo "⚠ 无法备份，跳过系统更新与常用工具"; fi
+    else UPG=0 TOOLS=0; INIT_SKIP+=" 系统更新/常用工具"; warn "无法备份，跳过系统更新与常用工具"; fi
   fi
   if [ $UPG = 1 ]; then log "更新系统"; apt-get "${o[@]}" full-upgrade -y; fi
   if [ $TOOLS = 1 ]; then
@@ -1042,13 +1047,13 @@ $([ $TOOLS = 1 ] && [ -n "$miss" ] && echo "撤销本次新装的常用工具：
     V6_LEFTOVER=1
   fi
   # 没有升级前的软件包清单就不自动卸载（卸了无从对照恢复）
-  case $INIT_SKIP in *系统更新*) echo "⚠ 软件包清单未备份，跳过 apt-get autoremove" ;; *) apt-get autoremove -y ;; esac
-  [ "${F2B_FAIL:-0}" = 1 ] && echo "⚠ 防爆破未成功启用，见上方提示"
-  if [ "${CLOCK_NOSYNC:-0}" = 1 ]; then echo "⚠ 时钟：chrony 失败且回退 timesyncd 也失败，当前没有校时服务，见上方提示"
-  elif [ "${CLOCK_KEPT:-0}" = 1 ]; then echo "⚠ 时钟：本机原有 chrony 未能同步/更新，已保留原样未回退，见上方提示"
-  elif [ "${CLOCK_FAIL:-0}" = 1 ]; then echo "⚠ 时钟：chrony 失败，已回退到 systemd-timesyncd"; fi
-  [ "${SWAP_FAIL:-0}" = 1 ] && echo "⚠ 交换区未成功启用，见上方提示"
-  [ -z "$INIT_SKIP" ] || echo "⚠ 因无法备份而跳过（未改动）：$INIT_SKIP"
+  case $INIT_SKIP in *系统更新*) warn "软件包清单未备份，跳过 apt-get autoremove" ;; *) apt-get autoremove -y ;; esac
+  [ "${F2B_FAIL:-0}" = 1 ] && warn "防爆破未成功启用，见上方提示"
+  if [ "${CLOCK_NOSYNC:-0}" = 1 ]; then warn "时钟：chrony 失败且回退 timesyncd 也失败，当前没有校时服务，见上方提示"
+  elif [ "${CLOCK_KEPT:-0}" = 1 ]; then warn "时钟：本机原有 chrony 未能同步/更新，已保留原样未回退，见上方提示"
+  elif [ "${CLOCK_FAIL:-0}" = 1 ]; then warn "时钟：chrony 失败，已回退到 systemd-timesyncd"; fi
+  [ "${SWAP_FAIL:-0}" = 1 ] && warn "交换区未成功启用，见上方提示"
+  [ -z "$INIT_SKIP" ] || warn "因无法备份而跳过（未改动）：$INIT_SKIP"
   log "完成。重启后执行 bash vps.sh check 核对"
   echo "  本轮各项改动前的备份与回滚说明：$BAK_ROOT/（每个目录一份 回滚说明.txt）"
 }
@@ -1083,7 +1088,7 @@ menu_reinstall() {
   done
   port=$((10#$port))
   [ "$port" = 22 ] || args+=(--ssh-port "$port")
-  echo "⚠ 将清空整块硬盘重装 Debian 13；用户 root，登录方式：$([ -n "$key" ] && echo 公钥 || echo 密码)，SSH 端口：$port"
+  warn "将清空整块硬盘重装 Debian 13；用户 root，登录方式：$([ -n "$key" ] && echo 公钥 || echo 密码)，SSH 端口：$port"
   ask confirm "确认请输入 yes" no
   [ "$confirm" = yes ] || { echo "已取消"; exit 0; }
   NO_COUNTDOWN=1 do_reinstall "${args[@]}"
@@ -1120,9 +1125,9 @@ menu_init() {
   # 此时改动已做完：这里读不到输入不能再说"未做任何改动"
   # 有遗留的禁用 IPv6 配置时，重启会让它生效（仅 IPv6 公网入口的机器会失联）→ 默认不重启
   local r d=y
-  [ "${V6_LEFTOVER:-0}" = 1 ] && { d=n; echo "⚠ 有遗留的禁用 IPv6 配置，重启后 IPv6 会被禁用；确认无影响再重启，否则先删掉 $V6CONF"; }
+  [ "${V6_LEFTOVER:-0}" = 1 ] && { d=n; warn "有遗留的禁用 IPv6 配置，重启后 IPv6 会被禁用；确认无影响再重启，否则先删掉 $V6CONF"; }
   # 防爆破/时钟有失败：先处理再重启（尤其没有校时服务时），默认不重启
-  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}${INIT_SKIP:+1}" = 000 ] || { d=n; echo "⚠ 有项目未成功（见上方提示），建议先处理再重启"; }
+  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}${INIT_SKIP:+1}" = 000 ] || { d=n; warn "有项目未成功（见上方提示），建议先处理再重启"; }
   read -rp "现在重启？(y/n) [$d]: " r </dev/tty || { echo; echo "初始化改动已保留，尚未重启；请手动 reboot"; exit 1; }
   # reboot 只是发出请求、立刻返回：不 exit 的话会先打出下面的「未重启」
   if [[ ${r:-$d} =~ ^[Yy] ]]; then echo "正在重启…"; reboot; exit 0; fi
@@ -1130,17 +1135,34 @@ menu_init() {
   [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}${INIT_SKIP:+1}" = 000 ] || exit 1
 }
 
+banner() {
+  local os mem
+  os=$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-未知}") || os=未知
+  mem=$(awk '/^MemTotal:/{printf "%.1fG", $2/1048576}' /proc/meminfo 2>/dev/null) || mem="?"
+  printf '%s\n' "${C_C}══════════════════════════════════════════════════════${C_0}"
+  printf '%s\n' "  ${C_B}vps-oneclick${C_0}  Debian 13 一键重装与优化  ${C_C}v$VPS_VER${C_0}"
+  printf '%s\n' "${C_C}══════════════════════════════════════════════════════${C_0}"
+  echo "  系统：$os　内核：$(uname -r)　内存：$mem"
+  echo "  每项改动前自动备份：$BAK_ROOT/（各目录有 回滚说明.txt）"
+  echo
+}
+mi() { printf '  %s%2s%s) %s\n' "$C_G" "$1" "$C_0" "$2"; }
 menu() {
-  echo "1) 重装 Debian 13（清盘）"
-  echo "2) 初始化：更新/工具/内核/BBR/防爆破/时钟/交换区/可选禁用IPv6（重装后执行）"
-  echo "3) 检查结果"
-  echo "4) SSH 防爆破（fail2ban）"
-  echo "5) 时钟同步（chrony + 北京时区）"
-  echo "6) 禁用 IPv6"
-  echo "7) 交换区（${SWAP_MB:-$(swap_auto_mb)}MB /swapfile）"
-  echo "8) 禁止中国大陆直连（SSH 端口放行）"
-  echo "9) 禁 ping（不回应 ICMP echo）"
-  echo "0) 退出"
+  banner
+  echo "${C_B}【安装】${C_0}"
+  mi 1 "重装 Debian 13（${C_R}清空整盘${C_0}，调用 bin456789/reinstall）"
+  mi 2 "初始化：更新/工具/XanMod 内核/BBR/防爆破/时钟/交换区/可选禁用 IPv6"
+  mi 3 "检查结果"
+  echo "${C_B}【加固】${C_0}"
+  mi 4 "SSH 防爆破（fail2ban）"
+  mi 6 "禁用 IPv6"
+  mi 8 "禁止中国大陆直连（SSH 端口照常放行）"
+  mi 9 "禁 ping（不回应 ICMP echo）"
+  echo "${C_B}【维护】${C_0}"
+  mi 5 "时钟同步（chrony + 北京时区）"
+  mi 7 "交换区（${SWAP_MB:-$(swap_auto_mb)}MB /swapfile）"
+  mi 0 "退出"
+  echo
   local c; ask c "请选择" 2
   case $c in
     1) menu_reinstall ;;
@@ -1159,6 +1181,7 @@ menu() {
 
 do_check() {
   local bad=0 v f on=""
+  echo "${C_B}━━━━━━━━━━━━ vps.sh 检查结果 ━━━━━━━━━━━━${C_0}"
   echo "内核:     $(uname -r)"
   v=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) || { v=查询失败; bad=1; }
   echo "拥塞控制: $v"
@@ -1217,7 +1240,9 @@ do_check() {
   local k pv=""; for k in $(noping_keys); do pv+=$(sysctl -n "$k" 2>/dev/null || echo "?"); done
   case $pv in 1|11) echo "禁 ping:  已启用" ;; 0|00) echo "禁 ping:  未启用" ;;
     *) echo "禁 ping:  状态异常（$(noping_keys | paste -sd' ') = $pv），重跑 bash vps.sh noping"; bad=1 ;; esac
-  [ $bad = 0 ] || { echo "有检查项未通过"; return 1; }
+  echo "${C_B}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${C_0}"
+  [ $bad = 0 ] || { echo "${C_R}✘ 有检查项未通过，见上方${C_0}"; return 1; }
+  echo "${C_G}✔ 全部检查通过${C_0}"
 }
 
 case ${1:-} in
