@@ -784,7 +784,7 @@ bak_save() {
   {
     echo "vps.sh $name 执行前的备份（$(date '+%F %T')）"
     for f; do
-      if [ -e "$f" ] || [ -L "$f" ]; then cp -a "$f" "$d/" || { warn "备份 $f 失败，未改动" >&2; return 1; }; echo "  已备份：$f"
+      if [ -e "$f" ] || [ -L "$f" ]; then cp -a "$f" "$d/" || { echo "⚠ 备份 $f 失败，未改动" >&2; return 1; }; echo "  已备份：$f"
       else echo "  原来不存在：$f"; fi
     done
     echo; echo "$note"
@@ -931,7 +931,8 @@ setup_cnblock() {
   rm -rf "$tmp"
   log "已禁止中国大陆直连：IPv4 $n4 段 / IPv6 $n6 段；SSH 端口 $ssh 放行；服务端口 tcp:${tcp:-无} udp:${udp:-无}（重启后保持）"
   echo "  白名单 $CNB_ALLOW；更新数据重跑 bash vps.sh cnblock；撤销 bash vps.sh cnblock off"
-  echo "  注意：只管本机监听的服务；Docker 映射端口走转发链，不在此列"
+  echo "  注意：放行的是此刻的 SSH 端口；以后改了 SSH 端口，先保持当前连接，重跑 bash vps.sh cnblock 再用新端口测试登录"
+  echo "  Docker 映射端口走转发链，不在拦截范围内"
 }
 cnblock_off() {
   local bad=0
@@ -1143,7 +1144,8 @@ banner() {
   printf '%s\n' "  ${C_B}vps-oneclick${C_0}  Debian 13 一键重装与优化  ${C_C}v$VPS_VER${C_0}"
   printf '%s\n' "${C_C}══════════════════════════════════════════════════════${C_0}"
   echo "  系统：$os　内核：$(uname -r)　内存：$mem"
-  echo "  每项改动前自动备份：$BAK_ROOT/（各目录有 回滚说明.txt）"
+  echo "  除重装外，每项改动前自动备份到 $BAK_ROOT/（各目录有 回滚说明.txt）"
+  echo "  ${C_R}重装会清空整盘、无法回滚，请先自行异地备份数据${C_0}"
   echo
 }
 mi() { printf '  %s%2s%s) %s\n' "$C_G" "$1" "$C_0" "$2"; }
@@ -1180,13 +1182,13 @@ menu() {
 }
 
 do_check() {
-  local bad=0 v f on=""
+  local bad=0 v f on="" off=""   # off：核心优化项未启用（不算异常，单独列出）
   echo "${C_B}━━━━━━━━━━━━ vps.sh 检查结果 ━━━━━━━━━━━━${C_0}"
   echo "内核:     $(uname -r)"
   v=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) || { v=查询失败; bad=1; }
-  echo "拥塞控制: $v"
+  echo "拥塞控制: $v"; [ "$v" = bbr ] || off+=" BBR"
   v=$(sysctl -n net.core.default_qdisc 2>/dev/null) || { v=查询失败; bad=1; }
-  echo "队列:     $v"
+  echo "队列:     $v"; [ "$v" = fq ] || off+=" fq"
   if [ ! -d /proc/sys/net/ipv6 ]; then
     echo "IPv6:     内核已无 IPv6"
   else
@@ -1205,7 +1207,7 @@ do_check() {
     if v=$(fail2ban-client status sshd 2>/dev/null); then
       echo "防爆破:   工作中，当前封禁 $(awk -F: '/Currently banned/{gsub(/[[:space:]]/,"",$2); print $2}' <<<"$v") 个"
     else echo "防爆破:   fail2ban 未正常工作"; bad=1; fi
-  else echo "防爆破:   未安装"; fi
+  else echo "防爆破:   未安装"; off+=" 防爆破"; fi
   if command -v chronyc >/dev/null; then
     if v=$(chronyc -n tracking 2>/dev/null); then
       v=$(awk -F': ' '/Leap status/{print $2}' <<<"$v")
@@ -1219,7 +1221,7 @@ do_check() {
   # 没有交换区只提示不判失败（可能是有意不建）；fstab 里登记了却没启用才算异常
   if v=$(swapon --noheadings --show=NAME,SIZE,USED 2>/dev/null); then
     if [ -n "$v" ]; then echo "交换区:   $(tr -s ' \n' ' ' <<<"$v")"
-    else echo "交换区:   无（需要可执行 bash vps.sh swap）"; fi
+    else echo "交换区:   无（需要可执行 bash vps.sh swap）"; off+=" 交换区"; fi
     # fstab 里应自动启用的交换项（排除 noauto）逐个核对是否在用（另有交换区在用时也要查）
     local act d ents; act=$(awk '{print $1}' <<<"$v" | xargs -r -n1 readlink -f) || true   # 个别路径解析不了不中断检查
     if ents=$(awk '$1!~/^#/ && $3=="swap" && $4!~/(^|,)noauto(,|$)/{print $1}' /etc/fstab 2>/dev/null); then
@@ -1242,7 +1244,8 @@ do_check() {
     *) echo "禁 ping:  状态异常（$(noping_keys | paste -sd' ') = $pv），重跑 bash vps.sh noping"; bad=1 ;; esac
   echo "${C_B}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${C_0}"
   [ $bad = 0 ] || { echo "${C_R}✘ 有检查项未通过，见上方${C_0}"; return 1; }
-  echo "${C_G}✔ 全部检查通过${C_0}"
+  if [ -n "$off" ]; then echo "${C_Y}✔ 没有异常项；以下优化未启用（有意不装可忽略）：$off${C_0}"
+  else echo "${C_G}✔ 全部检查通过${C_0}"; fi
 }
 
 case ${1:-} in
