@@ -147,7 +147,7 @@ install_kernel() {
   local kmiss; kmiss=$(missing_pkgs gnupg wget ca-certificates)
   local before; before=$(dpkg-query -W -f='${db:Status-Abbrev}${Package}\n' '*xanmod*' 2>/dev/null | sed -n 's/^[ih]i *//p' | LC_ALL=C sort || true)
   bak_save kernel "恢复到执行前（卸掉本次新增的 XanMod 包，软件源与密钥恢复原样）：
-  1. 执行前$([ -n "$before" ] && echo "已装 XanMod：$(echo $before)" || echo "没装 XanMod，会换回 Debian 内核，先确认还装着它：dpkg -l 'linux-image-*' | grep '^ii' | grep -v xanmod
+  1. 执行前$([ -n "$before" ] && echo "已装 XanMod：$(echo $before)" || echo "没装 XanMod，会换回 Debian 内核，先确认还装着它：dpkg -l 'linux-image-*' | grep -E '^[ih]i' | grep -v xanmod
      （没有就先装：apt-get install -y linux-image-amd64，云内核机器用 linux-image-cloud-amd64）")
   2. 执行：
   apt-get purge -y \$(dpkg-query -W -f='\${db:Status-Abbrev}\${Package}\\n' '*xanmod*' | sed -n 's/^[ih]i *//p' | LC_ALL=C sort | LC_ALL=C comm -13 $BAK_ROOT/<本目录>/xanmod-before.txt -)
