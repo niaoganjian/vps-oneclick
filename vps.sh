@@ -26,6 +26,8 @@ if [ -t 1 ]; then C_G=$'\033[32m' C_Y=$'\033[33m' C_R=$'\033[31m' C_C=$'\033[36m
 else C_G="" C_Y="" C_R="" C_C="" C_B="" C_0=""; fi
 log()  { printf '%s==> %s%s\n' "$C_G" "$*" "$C_0"; }
 warn() { printf '%s%s%s\n' "$C_Y" "⚠ $*" "$C_0"; }
+missing_pkgs() { local p; for p; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || printf ' %s' "$p"; done; }
+AUTORM="卸载后留下的依赖库：apt-get autoremove（先用 apt-get -s autoremove 看清单，确认没有你要的包再执行）"
 
 # 校验要交给安装器的公钥：它会成为唯一凭据（密码登录被关），残缺就永远登不上
 # 只接受内联公钥或本地文件；URL / github: 等远程来源无法预先校验，拒绝
@@ -140,6 +142,7 @@ install_kernel() {
   esac
   log "CPU psABI = x86-64-v$lv，安装 $pkg"
   # 记下执行前已装的 XanMod 包：回滚只卸本次新增的（换分支时不误卸原有内核），源与密钥按原样恢复
+  local kmiss; kmiss=$(missing_pkgs gnupg wget ca-certificates)
   local before; before=$(dpkg-query -W -f='${db:Status-Abbrev}${Package}\n' '*xanmod*' 2>/dev/null | sed -n 's/^ii *//p' | LC_ALL=C sort || true)
   bak_save kernel "恢复到执行前（卸掉本次新增的 XanMod 包，软件源与密钥恢复原样）：
   1. 执行前$([ -n "$before" ] && echo "已装 XanMod：$(echo $before)" || echo "没装 XanMod，会换回 Debian 内核，先确认还装着它：dpkg -l 'linux-image-*' | grep '^ii' | grep -v xanmod
@@ -147,8 +150,9 @@ install_kernel() {
   2. 执行：
   apt-get purge -y \$(dpkg-query -W -f='\${db:Status-Abbrev}\${Package}\\n' '*xanmod*' | sed -n 's/^ii *//p' | LC_ALL=C sort | LC_ALL=C comm -13 $BAK_ROOT/<本目录>/xanmod-before.txt -)
 $(bak_undo /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-archive-keyring.gpg)
-  apt-get update; update-grub
+  apt-get update; update-grub$([ -z "$kmiss" ] || printf '\n  apt-get remove -y%s' "$kmiss")
   3. 上一步若卸掉了正在运行的内核（执行前运行：$(uname -r)），立即重启并用 uname -r 确认
+$AUTORM
 执行前已装的内核包：$(dpkg-query -W -f='${Package} ' 'linux-image-*' 2>/dev/null || true)" \
     /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-archive-keyring.gpg &&
     { [ -z "$before" ] || printf '%s\n' "$before" > "$BAK_LAST/xanmod-before.txt"; } && touch "$BAK_LAST/xanmod-before.txt" ||
@@ -479,13 +483,15 @@ setup_fail2ban() {
   fi
   admin=${F2B_ADMIN:-}   # 只放行管理员明确确认过的地址（菜单里询问；命令行可用 F2B_ADMIN=IP）
   log "安装 fail2ban（SSH 端口 $ports；白名单：本机回环${admin:+ + 已确认的管理来源 $admin}）"
-  local had=0 undo; dpkg-query -W -f='${Status}' fail2ban 2>/dev/null | grep -q "install ok installed" && had=1
+  local undo fmiss; fmiss=$(missing_pkgs fail2ban python3-systemd nftables)
   undo="恢复到执行前的配置：
 $(bak_undo $F2B_CONF /etc/fail2ban/jail.d/99-vps-oneclick.conf)
 $(f2b_state_undo)"
-  if [ $had = 0 ]; then undo+="
-本次之前没装 fail2ban，撤销（remove 保留可能残留的旧配置，不用 purge）：
-  apt-get remove -y fail2ban; nft delete table inet f2b-table 2>/dev/null"; fi
+  [ -z "$fmiss" ] || undo+="
+卸掉本次新装的软件包（remove 保留可能残留的旧配置，不用 purge）：
+  nft delete table inet f2b-table 2>/dev/null || true
+  apt-get remove -y$fmiss
+$AUTORM"
   bak_save fail2ban "$undo" $F2B_CONF /etc/fail2ban/jail.d/99-vps-oneclick.conf || { F2B_FAIL=1; return 0; }
   apt-get install -y fail2ban python3-systemd nftables
   # 旧版本写的文件（会被 Debian 默认配置覆盖，没用）：到确定要写新配置时才清，前面任何跳过都不动原有配置
@@ -1020,11 +1026,10 @@ do_init() {
   v6_preflight   # 必须在任何 apt 操作之前
   apt-get update
   if [ $UPG = 1 ] || [ $TOOLS = 1 ]; then
-    local p miss=""
-    for p in $INIT_TOOLS; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || miss+=" $p"; done
+    local miss; miss=$(missing_pkgs $INIT_TOOLS)
     if bak_save packages "系统更新（full-upgrade）无法自动回滚：旧版本软件包通常已不在源里。
 执行前的软件包与版本清单：本目录 packages-before.txt（对比：dpkg-query -W | diff $BAK_ROOT/<本目录>/packages-before.txt -）
-$([ $TOOLS = 1 ] && [ -n "$miss" ] && echo "撤销本次新装的常用工具：apt-get remove -y$miss" || echo "常用工具：执行前均已安装或本次未选，无需撤销")"; then
+$([ $TOOLS = 1 ] && [ -n "$miss" ] && printf '撤销本次新装的常用工具：\n  apt-get remove -y%s\n%s' "$miss" "$AUTORM" || echo "常用工具：执行前均已安装或本次未选，无需撤销")"; then
       # 清单是升级前唯一的版本记录：写不成功就不升级
       if ! { dpkg-query -W > "$BAK_LAST/packages-before.txt" 2>/dev/null && [ -s "$BAK_LAST/packages-before.txt" ]; }; then
         UPG=0 TOOLS=0; INIT_SKIP+=" 系统更新/常用工具"; warn "软件包清单写入失败，跳过系统更新与常用工具"
