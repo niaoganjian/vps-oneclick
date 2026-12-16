@@ -344,7 +344,10 @@ disable_ipv6() {
   fi
   # 记下各接口执行前的实际值，回滚按原值恢复（不一律改成 0）
   local v6orig="" pf
-  for pf in /proc/sys/net/ipv6/conf/*/disable_ipv6; do v6orig+="  echo $(cat "$pf" 2>/dev/null || echo 0) > $pf"$'\n'; done
+  # all 必须先恢复（写 all 会连带改掉各接口），再恢复 default 和各接口
+  for pf in /proc/sys/net/ipv6/conf/all/disable_ipv6 /proc/sys/net/ipv6/conf/default/disable_ipv6 /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+    case $pf in */conf/all/*|*/conf/default/*) [[ $v6orig == *"$pf"* ]] && continue ;; esac
+    v6orig+="  echo $(cat "$pf" 2>/dev/null || echo 0) > $pf"$'\n'; done
   if [ $ok = 1 ]; then
     wrote=1
     # 写完核对内容（磁盘满等会留下空/截断文件，而 sysctl -p 空文件也返回成功）
@@ -474,7 +477,8 @@ setup_fail2ban() {
 $(bak_undo $F2B_CONF /etc/fail2ban/jail.d/99-vps-oneclick.conf)
 $(f2b_state_undo)"
   if [ $had = 0 ]; then undo+="
-本次之前没装 fail2ban，完全撤销：apt-get purge -y fail2ban; nft delete table inet f2b-table 2>/dev/null"; fi
+本次之前没装 fail2ban，撤销（remove 保留可能残留的旧配置，不用 purge）：
+  apt-get remove -y fail2ban; nft delete table inet f2b-table 2>/dev/null"; fi
   bak_save fail2ban "$undo" $F2B_CONF /etc/fail2ban/jail.d/99-vps-oneclick.conf || { F2B_FAIL=1; return 0; }
   apt-get install -y fail2ban python3-systemd nftables
   # 旧版本写的文件（会被 Debian 默认配置覆盖，没用）：到确定要写新配置时才清，前面任何跳过都不动原有配置
@@ -630,12 +634,16 @@ setup_clock() {
     if systemctl is-active -q systemd-timesyncd; then undo+="
 本次用 chrony 替换了 systemd-timesyncd，换回去（装 timesyncd 会顺带卸掉 chrony）：
   apt-get install -y systemd-timesyncd && systemctl enable --now systemd-timesyncd
-  apt-get purge -y chrony"
+  apt-get remove -y chrony"
     else undo+="
 本次新装了 chrony（执行前没有 timesyncd 在运行），撤销：
-  apt-get purge -y chrony"; fi
+  apt-get remove -y chrony"; fi
+  else undo+="
+恢复 chrony 执行前的运行/自启状态：
+  systemctl $(systemctl is-active -q chrony && echo restart || echo stop) chrony
+  systemctl $(systemctl is-enabled -q chrony && echo enable || echo disable) chrony"
   fi
-  bak_save clock "$undo" || { CLOCK_FAIL=1; return 0; }
+  bak_save clock "$undo" || { INIT_SKIP+=" 时钟"; echo "⚠ 无法备份，跳过时钟"; return 0; }
   timedatectl set-timezone Asia/Shanghai || true
   if [ $custom = 1 ]; then
     log "timesyncd 配置了自定义时间源，保留它不替换；已设时区 Asia/Shanghai"
@@ -985,7 +993,7 @@ do_ipv6() {
 # 单独从菜单/命令行执行时也会跑 apt，同样要先过 IPv6 预检
 run_alone() {
   export DEBIAN_FRONTEND=noninteractive; v6_preflight; apt-get update; "$1"
-  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}" = 000 ] || exit 1
+  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}${INIT_SKIP:+1}" = 000 ] || exit 1
 }
 
 # 各项开关默认全开；菜单里可逐项关掉
@@ -1005,7 +1013,7 @@ do_init() {
     for p in $INIT_TOOLS; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || miss+=" $p"; done
     if bak_save packages "系统更新（full-upgrade）无法自动回滚：旧版本软件包通常已不在源里。
 执行前的软件包与版本清单：本目录 packages-before.txt（对比：dpkg-query -W | diff $BAK_ROOT/<本目录>/packages-before.txt -）
-$([ $TOOLS = 1 ] && [ -n "$miss" ] && echo "撤销本次新装的常用工具：apt-get purge -y$miss" || echo "常用工具：执行前均已安装或本次未选，无需撤销")"; then
+$([ $TOOLS = 1 ] && [ -n "$miss" ] && echo "撤销本次新装的常用工具：apt-get remove -y$miss" || echo "常用工具：执行前均已安装或本次未选，无需撤销")"; then
       # 清单是升级前唯一的版本记录：写不成功就不升级
       if ! { dpkg-query -W > "$BAK_LAST/packages-before.txt" 2>/dev/null && [ -s "$BAK_LAST/packages-before.txt" ]; }; then
         UPG=0 TOOLS=0; INIT_SKIP+=" 系统更新/常用工具"; echo "⚠ 软件包清单写入失败，跳过系统更新与常用工具"
@@ -1028,7 +1036,8 @@ $([ $TOOLS = 1 ] && [ -n "$miss" ] && echo "撤销本次新装的常用工具：
     log "注意：$V6CONF 是之前留下的，本轮未应用，但下次开机会生效；不想禁用请删掉它"
     V6_LEFTOVER=1
   fi
-  apt-get autoremove -y
+  # 没有升级前的软件包清单就不自动卸载（卸了无从对照恢复）
+  case $INIT_SKIP in *系统更新*) echo "⚠ 软件包清单未备份，跳过 apt-get autoremove" ;; *) apt-get autoremove -y ;; esac
   [ "${F2B_FAIL:-0}" = 1 ] && echo "⚠ 防爆破未成功启用，见上方提示"
   if [ "${CLOCK_NOSYNC:-0}" = 1 ]; then echo "⚠ 时钟：chrony 失败且回退 timesyncd 也失败，当前没有校时服务，见上方提示"
   elif [ "${CLOCK_KEPT:-0}" = 1 ]; then echo "⚠ 时钟：本机原有 chrony 未能同步/更新，已保留原样未回退，见上方提示"
@@ -1108,12 +1117,12 @@ menu_init() {
   local r d=y
   [ "${V6_LEFTOVER:-0}" = 1 ] && { d=n; echo "⚠ 有遗留的禁用 IPv6 配置，重启后 IPv6 会被禁用；确认无影响再重启，否则先删掉 $V6CONF"; }
   # 防爆破/时钟有失败：先处理再重启（尤其没有校时服务时），默认不重启
-  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}" = 000 ] || { d=n; echo "⚠ 有项目未成功（见上方提示），建议先处理再重启"; }
+  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}${INIT_SKIP:+1}" = 000 ] || { d=n; echo "⚠ 有项目未成功（见上方提示），建议先处理再重启"; }
   read -rp "现在重启？(y/n) [$d]: " r </dev/tty || { echo; echo "初始化改动已保留，尚未重启；请手动 reboot"; exit 1; }
   # reboot 只是发出请求、立刻返回：不 exit 的话会先打出下面的「未重启」
   if [[ ${r:-$d} =~ ^[Yy] ]]; then echo "正在重启…"; reboot; exit 0; fi
   echo "未重启；新内核等改动要重启后才生效"
-  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}" = 000 ] || exit 1
+  [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}${INIT_SKIP:+1}" = 000 ] || exit 1
 }
 
 menu() {
@@ -1210,7 +1219,7 @@ case ${1:-} in
   reinstall) shift; do_reinstall "$@" ;;
   init) [ "${2:-}" = --disable-ipv6 ] && NOV6=1
         [ "${F2B_DIRECT:-0}" = 1 ] || { F2B=0; echo "提示：命令行 init 未加 F2B_DIRECT=1（确认 SSH 入口直连），本次不装防爆破"; }
-        do_init; [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}" = 000 ] || exit 1 ;;
+        do_init; [ "${F2B_FAIL:-0}${CLOCK_FAIL:-0}${SWAP_FAIL:-0}${INIT_SKIP:+1}" = 000 ] || exit 1 ;;
   check) do_check ;;
   fail2ban) run_alone setup_fail2ban ;;
   clock) run_alone setup_clock ;;
