@@ -206,6 +206,10 @@ A：重跑 `bash vps.sh cnblock`。
 - 内核：[XanMod](https://xanmod.org/)
 - 中国大陆 IP 数据：[APNIC](https://www.apnic.net/) 官方分配表
 
+## 许可证
+
+本仓库以 [GPL-3.0](LICENSE) 发布。重装步骤在运行时下载并调用的 [bin456789/reinstall](https://github.com/bin456789/reinstall) 是独立项目，同样采用 GPL-3.0，版权归其作者所有。
+
 ## 免责声明
 
 重装会清空整块硬盘，请先备份数据。本脚本按现状提供，使用前请确认你清楚每一步在做什么，因使用产生的任何损失需自行承担。
