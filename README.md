@@ -51,12 +51,12 @@
 在**旧系统**上以 root 执行：
 
 ```bash
-curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.0/vps.sh
+curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.1/vps.sh
 sha256sum vps.sh       # 与 Release 页面公布的 SHA256 对照
 bash vps.sh            # 进入菜单，选 1
 ```
 
-> 上面固定的是 [v0.1.0 正式版](https://github.com/niaoganjian/vps-oneclick/releases/tag/v0.1.0)。想用最新开发版，把网址里的 `v0.1.0` 换成 `main`。
+> 上面固定的是 [v0.1.1 正式版](https://github.com/niaoganjian/vps-oneclick/releases/tag/v0.1.1)。想用最新开发版，把网址里的 `v0.1.1` 换成 `main`。
 
 也可以直接用命令行：
 
@@ -78,7 +78,7 @@ bash vps.sh reinstall --password '你的密码' --ssh-port 22
 
 ```bash
 apt-get update && apt-get install -y curl
-curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.0/vps.sh
+curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.1/vps.sh
 bash vps.sh            # 菜单选 2，逐项选择 y/n
 ```
 
