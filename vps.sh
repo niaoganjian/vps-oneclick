@@ -20,7 +20,7 @@ set -euo pipefail
 exec 9>/run/vps-oneclick.lock
 flock -n 9 || { echo "另一个 vps.sh 正在运行，请等它结束再执行（确认没有在跑：fuser -v /run/vps-oneclick.lock 查占用者）"; exit 1; }
 
-VPS_VER=2026.12.16
+VPS_VER=0.1.0
 # 颜色只在终端里用：被管道/重定向到日志时不夹带控制字符
 if [ -t 1 ]; then C_G=$'\033[32m' C_Y=$'\033[33m' C_R=$'\033[31m' C_C=$'\033[36m' C_B=$'\033[1m' C_0=$'\033[0m'
 else C_G="" C_Y="" C_R="" C_C="" C_B="" C_0=""; fi

@@ -1,0 +1,39 @@
+name: 问题反馈
+description: 运行出错、结果不对、兼容性问题
+body:
+  - type: markdown
+    attributes:
+      value: 提交前请把 IP、密码、公钥、主机名等隐私信息打码。
+  - type: input
+    id: version
+    attributes:
+      label: 脚本版本
+      description: 菜单顶部显示的版本号，或 `grep ^VPS_VER= vps.sh`
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 机器环境
+      description: 虚拟化类型（KVM/独服等）、CPU 核数、内存、硬盘；商家可写可不写
+      placeholder: KVM，1 核 1G，20G
+    validations:
+      required: true
+  - type: input
+    id: step
+    attributes:
+      label: 出问题的步骤
+      placeholder: 例如 init 的 XanMod 内核那一步
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: 报错输出与 bash vps.sh check 的结果
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充说明

@@ -1,8 +1,19 @@
 # vps-oneclick
 
+[![shellcheck](https://github.com/niaoganjian/vps-oneclick/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/niaoganjian/vps-oneclick/actions/workflows/shellcheck.yml) [![license](https://img.shields.io/github/license/niaoganjian/vps-oneclick)](LICENSE)
+
 把一台新 VPS 一键重装成 **Debian 13**，再完成常用优化和安全加固。脚本只有一个 Bash 文件，有交互菜单，也能直接用命令行跑。
 
 > **重装系统这一步调用的是 [bin456789/reinstall](https://github.com/bin456789/reinstall)（王煎饼的一键 DD / 重装脚本）**，本仓库没有重新实现。脚本会先从 GitHub 下载它，下载失败再走作者的国内镜像 cnb.cool。感谢原作者。
+
+![交互菜单](docs/screenshots/menu.svg)
+
+**特点**：每项改动前自动备份，并生成能直接复制执行的回滚说明 · 装完自检（防爆破会真的封一次测试地址）· 单文件、无遥测、不插广告 · 在两台低配 KVM 上从零重装、故障注入、逐项回滚实测过。
+
+<table><tr>
+<td><img src="docs/screenshots/check.svg" alt="检查结果"></td>
+<td><img src="docs/screenshots/rollback.svg" alt="自动生成的回滚说明"></td>
+</tr></table>
 
 ---
 
@@ -18,7 +29,7 @@
 | 时钟同步 | chrony，时区设为北京时间（SS2022 等协议对时间敏感） |
 | 交换区 | 按内存自动定大小，建 `/swapfile` 并写入 fstab |
 | 禁用 IPv6（可选） | 会先确认当前 SSH 不依赖 IPv6，防止把自己锁在外面 |
-| 禁止中国大陆直连（可选） | nftables + APNIC 官方数据。**SSH 端口永远放行**，支持白名单 |
+| 禁止中国大陆直连（可选） | nftables + APNIC 官方数据。默认放行当前 SSH 端口，支持白名单 |
 | 禁 ping（可选） | 不回应 ICMP echo，ping.pe 这类探测会显示 100% 丢包 |
 | 检查结果 | 一条命令核对以上各项是否生效 |
 | 备份与回滚 | 除重装外，**每项改动前都自动备份**，并生成可以直接复制执行的回滚说明 |
@@ -40,9 +51,12 @@
 在**旧系统**上以 root 执行：
 
 ```bash
-curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/main/vps.sh
+curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.0/vps.sh
+sha256sum vps.sh       # 与 Release 页面公布的 SHA256 对照
 bash vps.sh            # 进入菜单，选 1
 ```
+
+> 上面固定的是 [v0.1.0 正式版](https://github.com/niaoganjian/vps-oneclick/releases/tag/v0.1.0)。想用最新开发版，把网址里的 `v0.1.0` 换成 `main`。
 
 也可以直接用命令行：
 
@@ -64,7 +78,7 @@ bash vps.sh reinstall --password '你的密码' --ssh-port 22
 
 ```bash
 apt-get update && apt-get install -y curl
-curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/main/vps.sh
+curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.0/vps.sh
 bash vps.sh            # 菜单选 2，逐项选择 y/n
 ```
 
@@ -132,7 +146,7 @@ bash vps.sh cnblock
 ```
 
 - 数据来自 APNIC 官方分配表，包含 IPv4（约 8800 段）和 IPv6（约 2000 段）。数据明显偏少时，判定为下载不完整，不做改动。
-- **SSH 端口永远放行**，人在国内也能照常登录管理。注意：放行的是执行这条命令时 sshd 实际监听的端口。**以后改了 SSH 端口，先别断开当前连接，重跑 `bash vps.sh cnblock`，再用新端口测试登录。**
+- **默认放行 SSH 端口**，人在国内也能照常登录管理。注意：放行的是执行这条命令时 sshd 实际监听的端口。**以后改了 SSH 端口，先别断开当前连接，重跑 `bash vps.sh cnblock`，再用新端口测试登录。**
 - 来自大陆的连接：本机正在监听的服务端口一律丢弃（包括已经建立的连接），其他新建连接也拒绝。本机主动访问国内网站的回程流量不受影响。
 - 白名单：在 `/etc/vps-oneclick/cnblock-allow.txt` 里每行写一个 IP 或 CIDR，然后重跑 `bash vps.sh cnblock`。
 - 开机自动加载，加载时机在网卡起来之前。数据不会自动更新，需要更新时手动重跑一次。
@@ -172,9 +186,36 @@ vps.sh bbr 执行前的备份（2026-12-16 12:46:41）
 
 备份失败的项目一律跳过、不做改动，init 会在结尾列出被跳过的项目，并以退出码 1 结束。
 
+## 脚本会改动什么
+
+| 功能 | 写入或修改 | 需要重启 | 能否回滚 |
+|---|---|---|---|
+| 重装 | 整块硬盘（交给 bin456789/reinstall） | 是 | **不能** |
+| 系统更新 | 全部已装软件包升级到最新 | 内核更新后建议 | **不能**（只留升级前的包清单） |
+| 常用工具 | 安装 curl、vim、htop 等 | 否 | 能（卸载本次新装的包） |
+| XanMod 内核 | `/etc/apt/sources.list.d/xanmod-release.list`、`/etc/apt/keyrings/xanmod-archive-keyring.gpg`，安装内核包 | 是 | 能（卸载本次新装的包，重启回到 Debian 内核） |
+| BBR + fq | `/etc/sysctl.d/99-bbr.conf` | 否 | 能 |
+| 防爆破 | 安装 fail2ban，写 `/etc/fail2ban/jail.d/vps-oneclick.local`（旧版遗留的 `99-vps-oneclick.conf` 备份后删除） | 否 | 能（恢复原来的启停状态） |
+| 时钟同步 | 安装 chrony（替换 timesyncd），设北京时区 | 否 | 能 |
+| 交换区 | `/swapfile`、`/etc/fstab` | 否 | 能 |
+| 禁用 IPv6 | `/etc/sysctl.d/99-disable-ipv6.conf` | 否 | 能（按每个网卡原值恢复） |
+| 禁大陆 | `/etc/vps-oneclick/`、`/etc/systemd/system/vps-cnblock.service`，独立的 nftables 表 | 否 | 能（`bash vps.sh cnblock off`） |
+| 禁 ping | `/etc/sysctl.d/98-no-ping.conf` | 否 | 能（`bash vps.sh noping off`） |
+
+除此之外：`/root/vps-oneclick-bak/` 存放备份和回滚说明；网卡配置、GRUB 启动环境、timesyncd 配置只读取用于判断，不会修改。
+
+**运行时会访问的外部地址**（不会上传任何机器信息，没有统计或遥测）：
+
+| 地址 | 用途 |
+|---|---|
+| `raw.githubusercontent.com/bin456789/reinstall`，失败时改用 `cnb.cool` 镜像 | 下载重装脚本（取上游 main 分支最新版） |
+| Debian 官方源 | 系统更新和安装软件包 |
+| `dl.xanmod.org`、`deb.xanmod.org` | XanMod 的签名密钥和软件源 |
+| `ftp.apnic.net` | 禁大陆用的 IP 分配表 |
+
 ## 安全设计
 
-- **不锁死 SSH**：禁大陆永远放行 SSH 端口；禁用 IPv6 前会确认当前 SSH 不依赖 IPv6；防爆破会把你确认过的管理 IP 加进白名单。
+- **尽量不锁死 SSH**：禁大陆放行当前 SSH 端口；禁用 IPv6 前会确认当前 SSH 不依赖 IPv6；防爆破会把你确认过的管理 IP 加进白名单。
 - **失败就还原**：规则加载失败、开机服务写入失败、回读核对不一致时，自动还原到执行前。
 - **同一时间只跑一个实例**，避免两个进程同时改配置互相覆盖。
 - **重装有保护**：参数白名单；公钥先校验再显示指纹；检测到 UEFI BootNext 或 GRUB 一次性启动项时直接取消；中途按 Ctrl+C 会自动撤销重装启动项。
