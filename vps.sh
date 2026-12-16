@@ -12,6 +12,7 @@
 #   bash vps.sh swap                               # 单独建交换区（默认按内存自动定大小，SWAP_MB=2048 bash vps.sh swap 指定）
 #   bash vps.sh cnblock [off]                      # 禁止中国大陆直连本机（SSH 端口放行；off 撤销）
 #   bash vps.sh noping [off]                       # 禁 ping（不回应 ICMP echo；off 撤销）
+# 除重装外，每项改动前都备份到 /root/vps-oneclick-bak/<时间>-<功能>-XXXX/，内有 回滚说明.txt（重装清空整盘，无法回滚）
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "请用 root 运行"; exit 1; }
@@ -133,6 +134,24 @@ install_kernel() {
     *) pkg=linux-xanmod-lts-x64v1 ;;  # 主线不提供 v1，只能用 LTS
   esac
   log "CPU psABI = x86-64-v$lv，安装 $pkg"
+  local head
+  if dpkg-query -W -f='${Status}\n' '*xanmod*' 2>/dev/null | grep -q "install ok installed"; then
+    head="执行前已装着 XanMod（本次只是重装/更新），恢复执行前状态无需操作。
+如要彻底换回 Debian 自带内核："
+  else head="回滚（本次新装了 XanMod，换回 Debian 自带内核）："; fi
+  bak_save kernel "$head
+  1. 先确认还装着 Debian 内核：dpkg -l 'linux-image-*' | grep '^ii' | grep -v xanmod
+     （没有就先装：apt-get install -y linux-image-amd64，云内核机器用 linux-image-cloud-amd64）
+  2. 卸载 XanMod 并删掉它的软件源：
+  apt-get purge -y \$(dpkg-query -W -f='\${Package}\\n' '*xanmod*')
+  rm -f /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-archive-keyring.gpg
+  apt-get update; update-grub
+  3. 立即重启，uname -r 确认不是 xanmod
+（执行前若已配好 XanMod 源/密钥但没装内核，原文件已备份在本目录，需要时 cp 回去）
+执行前运行的内核：$(uname -r)
+执行前已装的内核包：$(dpkg-query -W -f='${Package} ' 'linux-image-*' 2>/dev/null || true)" \
+    /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-archive-keyring.gpg ||
+    { INIT_SKIP+=" XanMod内核"; echo "⚠ 无法备份，跳过 XanMod 内核"; return 0; }
   apt-get install -y gnupg wget ca-certificates
   install -d /etc/apt/keyrings
   wget -qO - https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o /etc/apt/keyrings/xanmod-archive-keyring.gpg
@@ -145,6 +164,10 @@ install_kernel() {
 
 enable_bbr() {
   log "开启 BBR + fq"
+  bak_save bbr "恢复到执行前：
+$(bak_undo /etc/sysctl.d/99-bbr.conf)
+  sysctl -w net.core.default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo pfifo_fast) net.ipv4.tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)" \
+    /etc/sysctl.d/99-bbr.conf || { INIT_SKIP+=" BBR"; echo "⚠ 无法备份，跳过 BBR"; return 0; }
   cat > /etc/sysctl.d/99-bbr.conf <<'EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -290,7 +313,8 @@ disable_ipv6() {
   # 备份用 cp -a 保留原权限；按完整路径存放（interfaces 与 interfaces.d/ 下可能同名）
   local f bak tmp targets=() changed=() had_conf=0 ok=1 wrote=0
   # 独占的备份目录（同一秒内再跑一次也不会复用、互相覆盖备份）
-  bak=$(mktemp -d "/root/interfaces-bak-$(date +%Y%m%d%H%M%S)-XXXX") || { echo "⚠ 创建备份目录失败，未做任何改动"; return 1; }
+  { mkdir -p "$BAK_ROOT" && chmod 700 "$BAK_ROOT" && bak=$(mktemp -d "$BAK_ROOT/$(date +%Y%m%d-%H%M%S)-ipv6-XXXX"); } ||
+    { echo "⚠ 创建备份目录失败，未做任何改动"; return 1; }
   for f in /etc/network/interfaces /etc/network/interfaces.d/*; do
     [ -f "$f" ] && grep -qE '^\s*iface\s+\S+\s+inet6' "$f" && targets+=("$f")
   done
@@ -318,13 +342,26 @@ disable_ipv6() {
     had_conf=1
     { mkdir -p "$bak${V6CONF%/*}" && cp -a "$V6CONF" "$bak$V6CONF"; } || { echo "⚠ 备份 $V6CONF 失败"; ok=0; }
   fi
+  # 记下各接口执行前的实际值，回滚按原值恢复（不一律改成 0）
+  local v6orig="" pf
+  for pf in /proc/sys/net/ipv6/conf/*/disable_ipv6; do v6orig+="  echo $(cat "$pf" 2>/dev/null || echo 0) > $pf"$'\n'; done
   if [ $ok = 1 ]; then
     wrote=1
     # 写完核对内容（磁盘满等会留下空/截断文件，而 sysctl -p 空文件也返回成功）
     if printf '%s\n' 'net.ipv6.conf.all.disable_ipv6 = 1' 'net.ipv6.conf.default.disable_ipv6 = 1' \
          'net.ipv6.conf.lo.disable_ipv6 = 1' > "$V6CONF" &&
        grep -qx 'net.ipv6.conf.lo.disable_ipv6 = 1' "$V6CONF" && sysctl -q -p "$V6CONF"; then
-      V6_DONE=1; rmdir "$bak" 2>/dev/null || true; return 0
+      V6_DONE=1
+      {
+        echo "vps.sh ipv6 执行前的备份（$(date '+%F %T')）：文件按原完整路径存放在本目录下"
+        echo; echo "恢复 IPv6："
+        for f in "${changed[@]}"; do echo "  cp -a $bak$f $f"; done
+        if [ $had_conf = 1 ]; then echo "  cp -a $bak$V6CONF $V6CONF"; else echo "  rm -f $V6CONF"; fi
+        printf '%s' "$v6orig"
+        echo "  然后重启（或 systemctl restart networking）让网卡重新拿到 IPv6 地址"
+      } > "$bak/回滚说明.txt" || true
+      echo "  改动前备份与回滚说明：$bak/回滚说明.txt"
+      return 0
     fi
   fi
   # 撤销本轮写下的持久配置，免得下次重启才突然生效
@@ -373,6 +410,9 @@ f2b_disable_sshd() {
   # 明确写 enabled = false 关掉它（只关 sshd，不动其他 jail），并核实确实停了
   # 不看服务当时是否在跑：停着时不写，下次启动又会按旧配置启用 sshd jail
   if command -v fail2ban-client >/dev/null; then
+    bak_save fail2ban-off "恢复到执行前：
+$(bak_undo $F2B_CONF)
+$(f2b_state_undo)" $F2B_CONF || { F2B_FAIL=1; return 0; }
     printf '[sshd]\n# vps.sh：SSH 经本机代理/容器转入，本机按来源封禁会封掉整个入口，故关闭\nenabled = false\n' > $F2B_CONF
     if systemctl is-active -q fail2ban; then
       systemctl restart fail2ban 2>/dev/null || { echo "⚠ fail2ban 重启失败，确认不了 sshd 封禁已关闭"; F2B_FAIL=1; }
@@ -429,6 +469,13 @@ setup_fail2ban() {
   fi
   admin=${F2B_ADMIN:-}   # 只放行管理员明确确认过的地址（菜单里询问；命令行可用 F2B_ADMIN=IP）
   log "安装 fail2ban（SSH 端口 $ports；白名单：本机回环${admin:+ + 已确认的管理来源 $admin}）"
+  local had=0 undo; dpkg-query -W -f='${Status}' fail2ban 2>/dev/null | grep -q "install ok installed" && had=1
+  undo="恢复到执行前的配置：
+$(bak_undo $F2B_CONF /etc/fail2ban/jail.d/99-vps-oneclick.conf)
+$(f2b_state_undo)"
+  if [ $had = 0 ]; then undo+="
+本次之前没装 fail2ban，完全撤销：apt-get purge -y fail2ban; nft delete table inet f2b-table 2>/dev/null"; fi
+  bak_save fail2ban "$undo" $F2B_CONF /etc/fail2ban/jail.d/99-vps-oneclick.conf || { F2B_FAIL=1; return 0; }
   apt-get install -y fail2ban python3-systemd nftables
   # 旧版本写的文件（会被 Debian 默认配置覆盖，没用）：到确定要写新配置时才清，前面任何跳过都不动原有配置
   rm -f /etc/fail2ban/jail.d/99-vps-oneclick.conf
@@ -568,10 +615,29 @@ f2b_selftest() {
 # 时钟：chrony 同步时间（会替换系统自带的 systemd-timesyncd），时区设为北京时间
 # SS2022 等协议对时间敏感，时间偏差大会连不上
 setup_clock() {
-  timedatectl set-timezone Asia/Shanghai || true
+  local undo custom=0 had_c=0
   # timesyncd 配了自定义时间源（可能是只放行内网 NTP 的环境）：替换会丢源，保留不动
-  if grep -hsqE '^[[:space:]]*(NTP|FallbackNTP)[[:space:]]*=[[:space:]]*[^[:space:]]' \
-      /etc/systemd/timesyncd.conf /etc/systemd/timesyncd.conf.d/*.conf; then
+  grep -hsqE '^[[:space:]]*(NTP|FallbackNTP)[[:space:]]*=[[:space:]]*[^[:space:]]' \
+      /etc/systemd/timesyncd.conf /etc/systemd/timesyncd.conf.d/*.conf && custom=1
+  dpkg-query -W -f='${Status}' chrony 2>/dev/null | grep -q "install ok installed" && had_c=1
+  undo="恢复时区：
+  timedatectl set-timezone $(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
+  if [ $custom = 1 ]; then
+    systemctl is-active -q chrony || systemctl is-active -q systemd-timesyncd || undo+="
+执行前没有校时服务在运行（本次按原配置启动了 timesyncd），撤销：
+  systemctl disable --now systemd-timesyncd"
+  elif [ $had_c = 0 ]; then
+    if systemctl is-active -q systemd-timesyncd; then undo+="
+本次用 chrony 替换了 systemd-timesyncd，换回去（装 timesyncd 会顺带卸掉 chrony）：
+  apt-get install -y systemd-timesyncd && systemctl enable --now systemd-timesyncd
+  apt-get purge -y chrony"
+    else undo+="
+本次新装了 chrony（执行前没有 timesyncd 在运行），撤销：
+  apt-get purge -y chrony"; fi
+  fi
+  bak_save clock "$undo" || { CLOCK_FAIL=1; return 0; }
+  timedatectl set-timezone Asia/Shanghai || true
+  if [ $custom = 1 ]; then
     log "timesyncd 配置了自定义时间源，保留它不替换；已设时区 Asia/Shanghai"
     # 只有配置不够：确认真有校时服务在跑；都没有就按原配置拉起 timesyncd
     if systemctl is-active -q chrony || systemctl is-active -q systemd-timesyncd; then return 0; fi
@@ -621,6 +687,10 @@ swap_in_fstab() { awk -v f="$SWAPFILE" '$1==f && $3=="swap" && $4!~/(^|,)noauto(
 swap_fstab() {
   local bk
   swap_in_fstab && return 0
+  if [ "${SWAP_BAKED:-0}" != 1 ]; then
+    bak_save swap-fstab "恢复执行前的 /etc/fstab：
+  cp -a $BAK_ROOT/<本目录>/fstab /etc/fstab" /etc/fstab || return 1
+  fi
   # 已登记成 noauto：是有意不开机挂载，保留原配置不追加重复行，但不能报「重启后保持」
   if awk -v f="$SWAPFILE" '$1==f && $3=="swap"{h=1} END{exit !h}' /etc/fstab 2>/dev/null; then
     echo "⚠ /etc/fstab 里 $SWAPFILE 登记为 noauto，已保留原配置，重启后不会自动挂载"; return 1
@@ -665,6 +735,11 @@ setup_swap() {
     echo "⚠ 根分区剩余 ${avail:-未知}MB，放 ${mb}MB 交换文件后不足 1G 余量，跳过"; SWAP_FAIL=1; return 0
   fi
   log "创建 ${mb}MB 交换文件 $SWAPFILE"
+  bak_save swap "撤销本次建的交换区：
+  swapoff $SWAPFILE
+  cp -a $BAK_ROOT/<本目录>/fstab /etc/fstab
+  rm -f $SWAPFILE" /etc/fstab || { SWAP_FAIL=1; return 0; }
+  SWAP_BAKED=1
   # dd 写满实际数据块（fallocate 的空洞文件在部分文件系统上 swapon 会拒）；先收紧权限再写
   if ! { (umask 077; dd if=/dev/zero of="$SWAPFILE" bs=1M count="$mb" status=none) &&
          chmod 600 "$SWAPFILE" && mkswap -q "$SWAPFILE" && swapon "$SWAPFILE"; }; then
@@ -682,6 +757,8 @@ do_swap() { SWAP_FAIL=0 SWAP_REPAIR=1; setup_swap; [ "$SWAP_FAIL" = 0 ] || exit 
 BAK_ROOT=/root/vps-oneclick-bak
 bak_save() {
   local name=$1 note=$2 d f; shift 2
+  # 符号链接：备份只能存下链接本身，后续写入落在链接目标上，回滚恢复不了原内容 → 本项不改
+  for f; do if [ -L "$f" ]; then echo "⚠ $f 是符号链接，备份存不下它指向的内容，为免改坏，本项跳过（未改动）"; return 1; fi; done
   # mktemp 保证唯一：同一秒内连跑两次也不会覆盖前一次的备份
   mkdir -p "$BAK_ROOT" && chmod 700 "$BAK_ROOT" && d=$(mktemp -d "$BAK_ROOT/$(date +%Y%m%d-%H%M%S)-$name-XXXX") ||
     { echo "⚠ 建备份目录失败（$BAK_ROOT），未改动"; return 1; }
@@ -689,12 +766,25 @@ bak_save() {
   {
     echo "vps.sh $name 执行前的备份（$(date '+%F %T')）"
     for f; do
-      if [ -e "$f" ]; then cp -p "$f" "$d/" || { echo "⚠ 备份 $f 失败，未改动" >&2; return 1; }; echo "  已备份：$f"
+      if [ -e "$f" ] || [ -L "$f" ]; then cp -a "$f" "$d/" || { echo "⚠ 备份 $f 失败，未改动" >&2; return 1; }; echo "  已备份：$f"
       else echo "  原来不存在：$f"; fi
     done
     echo; echo "$note"
   } > "$d/回滚说明.txt" || return 1
   BAK_LAST=$d
+  echo "  改动前备份与回滚说明：$d/回滚说明.txt"
+}
+# 按执行前 fail2ban 的运行/自启状态生成恢复命令（原来停着的不能回滚成启动）
+f2b_state_undo() {
+  if systemctl is-active -q fail2ban 2>/dev/null; then echo "  systemctl restart fail2ban"; else echo "  systemctl stop fail2ban"; fi
+  if systemctl is-enabled -q fail2ban 2>/dev/null; then echo "  systemctl enable fail2ban"; else echo "  systemctl disable fail2ban"; fi
+}
+# 回滚说明里「把文件恢复成执行前」的命令：原来有 → 从备份拷回；原来没有 → 删掉
+bak_undo() {
+  local f
+  for f; do
+    if [ -e "$f" ] || [ -L "$f" ]; then echo "  cp -a $BAK_ROOT/<本目录>/${f##*/} $f"; else echo "  rm -f $f"; fi
+  done
 }
 
 # ---------- 禁止中国大陆直连（nftables）----------
@@ -823,7 +913,6 @@ setup_cnblock() {
   rm -rf "$tmp"
   log "已禁止中国大陆直连：IPv4 $n4 段 / IPv6 $n6 段；SSH 端口 $ssh 放行；服务端口 tcp:${tcp:-无} udp:${udp:-无}（重启后保持）"
   echo "  白名单 $CNB_ALLOW；更新数据重跑 bash vps.sh cnblock；撤销 bash vps.sh cnblock off"
-  echo "  改动前备份与回滚说明：$BAK_LAST/回滚说明.txt"
   echo "  注意：只管本机监听的服务；Docker 映射端口走转发链，不在此列"
 }
 cnblock_off() {
@@ -835,7 +924,6 @@ cnblock_off() {
   cp -p $BAK_ROOT/<本目录>/cnblock.nft $CNB_NFT && nft -f $CNB_NFT
   cp -p $BAK_ROOT/<本目录>/vps-cnblock.service $CNB_UNIT && systemctl daemon-reload && systemctl enable vps-cnblock
 （或直接重跑 bash vps.sh cnblock 按最新数据重新生成）" "$CNB_NFT" "$CNB_UNIT" || return 1
-    echo "  撤销前备份与恢复说明：$BAK_LAST/回滚说明.txt"
   fi
   if systemctl is-enabled -q vps-cnblock 2>/dev/null; then systemctl disable -q vps-cnblock || bad=1; fi
   rm -f "$CNB_UNIT" "$CNB_NFT"; systemctl daemon-reload || bad=1
@@ -864,7 +952,6 @@ do_noping() {
   bak_save "noping${1:+-off}" "恢复到本次执行之前：
   $([ -e "$NOPING_CONF" ] && echo "cp -p $BAK_ROOT/<本目录>/$(basename "$NOPING_CONF") $NOPING_CONF" || echo "rm -f $NOPING_CONF")
   $cur" "$NOPING_CONF" || exit 1
-  echo "  改动前备份与回滚说明：$BAK_LAST/回滚说明.txt"
   if [ "${1:-}" = off ]; then
     rm -f "$NOPING_CONF"
     for k in $(noping_keys); do sysctl -qw "$k=0" || bad=1; done
@@ -892,7 +979,7 @@ do_ipv6() {
     fi
     exit 1
   fi
-  log "已禁用 IPv6（即时生效，重启后保持）。恢复：rm $V6CONF，用 /root/interfaces-bak-* 还原网卡配置后重启"
+  log "已禁用 IPv6（即时生效，重启后保持）。恢复见上面的 回滚说明.txt"
 }
 
 # 单独从菜单/命令行执行时也会跑 apt，同样要先过 IPv6 预检
@@ -903,18 +990,32 @@ run_alone() {
 
 # 各项开关默认全开；菜单里可逐项关掉
 # 禁用 IPv6 默认关：只有公网 IPv6、IPv4 是私网的机器禁用后会远程失联，必须由操作者确认后显式开启
+INIT_TOOLS="curl vim htop unzip jq bind9-dnsutils iperf3 mtr-tiny"   # Debian 13 的 dnsutils 只是虚拟包名，查不到安装状态
 UPG=1 TOOLS=1 KERNEL=1 BBR=1 F2B=1 CLOCK=1 SWAP=1 NOV6=0
 
 do_init() {
   export DEBIAN_FRONTEND=noninteractive
   local o=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+  INIT_SKIP=""
   V6_DONE=0 V6_LEFTOVER=0   # 只按本轮结果判断（不吃继承的环境变量）；menu_init 之后还要读 V6_LEFTOVER，不能 local
   v6_preflight   # 必须在任何 apt 操作之前
   apt-get update
+  if [ $UPG = 1 ] || [ $TOOLS = 1 ]; then
+    local p miss=""
+    for p in $INIT_TOOLS; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || miss+=" $p"; done
+    if bak_save packages "系统更新（full-upgrade）无法自动回滚：旧版本软件包通常已不在源里。
+执行前的软件包与版本清单：本目录 packages-before.txt（对比：dpkg-query -W | diff $BAK_ROOT/<本目录>/packages-before.txt -）
+$([ $TOOLS = 1 ] && [ -n "$miss" ] && echo "撤销本次新装的常用工具：apt-get purge -y$miss" || echo "常用工具：执行前均已安装或本次未选，无需撤销")"; then
+      # 清单是升级前唯一的版本记录：写不成功就不升级
+      if ! { dpkg-query -W > "$BAK_LAST/packages-before.txt" 2>/dev/null && [ -s "$BAK_LAST/packages-before.txt" ]; }; then
+        UPG=0 TOOLS=0; INIT_SKIP+=" 系统更新/常用工具"; echo "⚠ 软件包清单写入失败，跳过系统更新与常用工具"
+      fi
+    else UPG=0 TOOLS=0; INIT_SKIP+=" 系统更新/常用工具"; echo "⚠ 无法备份，跳过系统更新与常用工具"; fi
+  fi
   if [ $UPG = 1 ]; then log "更新系统"; apt-get "${o[@]}" full-upgrade -y; fi
   if [ $TOOLS = 1 ]; then
     log "安装常用工具"
-    apt-get "${o[@]}" install -y curl vim htop unzip jq dnsutils iperf3 mtr-tiny
+    apt-get "${o[@]}" install -y $INIT_TOOLS
   fi
   [ $KERNEL = 1 ] && install_kernel
   [ $BBR = 1 ] && enable_bbr
@@ -933,7 +1034,9 @@ do_init() {
   elif [ "${CLOCK_KEPT:-0}" = 1 ]; then echo "⚠ 时钟：本机原有 chrony 未能同步/更新，已保留原样未回退，见上方提示"
   elif [ "${CLOCK_FAIL:-0}" = 1 ]; then echo "⚠ 时钟：chrony 失败，已回退到 systemd-timesyncd"; fi
   [ "${SWAP_FAIL:-0}" = 1 ] && echo "⚠ 交换区未成功启用，见上方提示"
+  [ -z "$INIT_SKIP" ] || echo "⚠ 因无法备份而跳过（未改动）：$INIT_SKIP"
   log "完成。重启后执行 bash vps.sh check 核对"
+  echo "  本轮各项改动前的备份与回滚说明：$BAK_ROOT/（每个目录一份 回滚说明.txt）"
 }
 
 # ---------- 交互菜单 ----------
@@ -1116,5 +1219,5 @@ case ${1:-} in
   cnblock) do_cnblock "${2:-}" ;;
   noping) do_noping "${2:-}" ;;
   "") menu ;;
-  *) sed -n '2,14p' "$0"; exit 1 ;;
+  *) sed -n '2,15p' "$0"; exit 1 ;;
 esac
