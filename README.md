@@ -39,7 +39,7 @@
 - **面向国外 VPS。** 国内机器访问 XanMod 软件源很慢，内核基本装不上；下载 APNIC 数据会超时，禁大陆无法启用（禁大陆本来也只对国外机器有意义）。重装和其余功能在国内机器上未做实测。
 - 重装：bin456789/reinstall 支持的绝大多数 KVM / 独服都能用，详见上游说明。
 - 初始化和其余功能：针对 **Debian 13**，需要 root 和 systemd。作者在两台 KVM 上做过完整实测（1 核 1G，以及 1 核 453M、5G 硬盘）：从零重装、重复执行、故障注入、照回滚说明逐项回滚、多次重启。
-- 时钟同步：如果机房会丢 NTP 包，新装的 chrony 可能 30 秒内同步不上，脚本会尝试改回系统自带的 timesyncd，并在结尾提示。原来就装着 chrony、或 timesyncd 配了自定义时间源的，保留不动。
+- 时钟同步：如果机房会丢 NTP 包，新装的 chrony 可能 30 秒内同步不上，脚本会尝试改回系统自带的 timesyncd，并在结尾提示。原来就装着 chrony 的，脚本仍会更新、启用并重启它，只是同步不上时不改回 timesyncd；timesyncd 配了自定义时间源的，保留原配置不替换。
 - OpenVZ、LXC 这类容器 VPS 不能换内核，也不能重装，不适用。
 
 ---
@@ -51,12 +51,12 @@
 在**旧系统**上以 root 执行：
 
 ```bash
-curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.1/vps.sh
+curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.2/vps.sh
 sha256sum vps.sh       # 与 Release 页面公布的 SHA256 对照
 bash vps.sh            # 进入菜单，选 1
 ```
 
-> 上面固定的是 [v0.1.1 正式版](https://github.com/niaoganjian/vps-oneclick/releases/tag/v0.1.1)。想用最新开发版，把网址里的 `v0.1.1` 换成 `main`。
+> 上面固定的是 [v0.1.2 正式版](https://github.com/niaoganjian/vps-oneclick/releases/tag/v0.1.2)。想用最新开发版，把网址里的 `v0.1.2` 换成 `main`。
 
 也可以直接用命令行：
 
@@ -78,7 +78,7 @@ bash vps.sh reinstall --password '你的密码' --ssh-port 22
 
 ```bash
 apt-get update && apt-get install -y curl
-curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.1/vps.sh
+curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.2/vps.sh
 bash vps.sh            # 菜单选 2，逐项选择 y/n
 ```
 
@@ -216,7 +216,7 @@ vps.sh bbr 执行前的备份（2026-12-16 12:46:41）
 ## 安全设计
 
 - **尽量不锁死 SSH**：禁大陆放行当前 SSH 端口；禁用 IPv6 前会确认当前 SSH 不依赖 IPv6；防爆破会把你确认过的管理 IP 加进白名单。
-- **失败就还原**：禁大陆规则加载失败、开机服务写入失败或回读核对不一致时，自动恢复原规则；禁用 IPv6、交换区写入失败时也会自动还原。其他项出错会给出提示，可按备份目录里的回滚说明手动恢复。
+- **失败就还原**：禁大陆规则加载失败、开机服务写入失败或回读核对不一致时，自动恢复原规则；禁用 IPv6 写入失败时会还原持久配置（运行时可能已部分生效，脚本会提示）；交换区登记 fstab 失败时会还原 /etc/fstab，已启用的 /swapfile 保留，重启后不会自动挂载。其他项出错会给出提示，可按备份目录里的回滚说明手动恢复。
 - **同一时间只跑一个实例**，避免两个进程同时改配置互相覆盖。
 - **重装有保护**：参数白名单；公钥先校验再显示指纹；检测到 UEFI BootNext 或 GRUB 一次性启动项时直接取消；中途按 Ctrl+C 会自动撤销重装启动项。
 

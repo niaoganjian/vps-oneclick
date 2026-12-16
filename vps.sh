@@ -20,7 +20,7 @@ set -euo pipefail
 exec 9>/run/vps-oneclick.lock
 flock -n 9 || { echo "另一个 vps.sh 正在运行，请等它结束再执行（确认没有在跑：fuser -v /run/vps-oneclick.lock 查占用者）"; exit 1; }
 
-VPS_VER=0.1.1
+VPS_VER=0.1.2
 # 颜色只在终端里用：被管道/重定向到日志时不夹带控制字符
 if [ -t 1 ]; then C_G=$'\033[32m' C_Y=$'\033[33m' C_R=$'\033[31m' C_C=$'\033[36m' C_B=$'\033[1m' C_0=$'\033[0m'
 else C_G="" C_Y="" C_R="" C_C="" C_B="" C_0=""; fi
@@ -835,9 +835,8 @@ cnb_unit_text() {
     "ExecStart=$(command -v nft) -f $CNB_NFT" '' '[Install]' 'WantedBy=sysinit.target'
 }
 setup_cnblock() {
-  local ssh pxy tmp n4 n6 tcp udp a4="" a6="" old="" e nmiss allow_new=0 dir_new=0
-  # 执行前的状态：白名单、目录是否已有（nftables 是否已装到临装前再看）。都等到确定要改时才动，失败时据此还原
-  [ -f "$CNB_ALLOW" ] || allow_new=1
+  local ssh pxy tmp n4 n6 tcp udp a4="" a6="" old="" e nmiss pkg_new=0 dir_new=0 pre_on=0 reload_ok=0
+  # 执行前目录是否已有（nftables 是否已装、规则表是否在生效，到临装/临加载前再看）。都等到确定要改时才动，失败时据此还原
   [ -d "$CNB_DIR" ] || dir_new=1
   ssh=$(sshd_ports)
   [ -n "$ssh" ] || { warn "识别不到 sshd 实际监听端口，为免把自己锁在外面，未启用禁大陆"; return 1; }
@@ -857,8 +856,8 @@ setup_cnblock() {
   n4=$(wc -l < "$tmp/v4"); n6=$(wc -l < "$tmp/v6")
   # 正常 CN IPv4 约 8000~9000 段、IPv6 约 3000 段；明显偏少 = 下载残缺，宁可不动
   if [ "$n4" -lt 5000 ] || [ "$n6" -lt 1000 ]; then rm -rf "$tmp"; warn "APNIC 数据异常（IPv4 $n4 段 / IPv6 $n6 段），未改动"; return 1; fi
-  # 白名单文件原来没有时，内容就是空的：此处只读，模板等规则加载成功后才建
-  [ $allow_new = 1 ] || for e in $(sed 's/#.*//' "$CNB_ALLOW"); do if [[ $e == *:* ]]; then a6+="${a6:+, }$e"; else a4+="${a4:+, }$e"; fi; done
+  # 白名单此处只读；原来没有时内容就是空的，模板等规则加载成功后才建
+  [ ! -f "$CNB_ALLOW" ] || for e in $(sed 's/#.*//' "$CNB_ALLOW"); do if [[ $e == *:* ]]; then a6+="${a6:+, }$e"; else a4+="${a4:+, }$e"; fi; done
   tcp=$(cnb_svc_ports t "$ssh"); udp=$(cnb_svc_ports u "$ssh")
   {
     echo "# 由 vps.sh cnblock 生成（$(date '+%F %T')）：IPv4 $n4 段 / IPv6 $n6 段；SSH 端口 $ssh 放行"
@@ -891,48 +890,63 @@ setup_cnblock() {
     echo '}'
   } > "$tmp/new.nft"
   # 本次新装的 nftables：失败还原时一并卸掉，否则提示「未改动 / 已还原」却留下了新装的包
-  cnb_unpkg() { [ -z "$nmiss" ] || [ -n "$(missing_pkgs nftables)" ] || apt-get remove -y nftables >/dev/null 2>&1 || warn "卸载本次新装的 nftables 失败：apt-get remove -y nftables"; }
+  # 判断已装看 dpkg 记录：装到一半失败（unpacked/half-configured 等）也要卸；失败返回 1，调用处必须接住
+  cnb_unpkg() {
+    local st; [ $pkg_new = 1 ] || return 0
+    st=$(dpkg-query -W -f='${db:Status-Status}' nftables 2>/dev/null || true)
+    case $st in ""|not-installed|config-files) return 0 ;; esac
+    apt-get remove -y nftables >/dev/null 2>&1 && return 0
+    warn "卸载本次新装的 nftables 失败：apt-get remove -y nftables"; return 1
+  }
   nmiss=$(missing_pkgs nftables)   # 临装前才判断：下载期间别的 apt 任务装上的不算本次新装
+  # 本次新装 = 装之前 dpkg 里完全没有（原来就装到一半的，修好它但失败时不归本次卸）
+  case $(dpkg-query -W -f='${db:Status-Status}' nftables 2>/dev/null || true) in ""|not-installed|config-files) [ -z "$nmiss" ] || pkg_new=1 ;; esac
   if [ -n "$nmiss" ]; then
     log "安装 nftables"
-    { apt-get update && apt-get install -y nftables; } || { rm -rf "$tmp"; cnb_unpkg; warn "安装 nftables 失败，未启用禁大陆"; return 1; }
+    { apt-get update && apt-get install -y nftables; } || { rm -rf "$tmp"; cnb_unpkg || true; warn "安装 nftables 失败，未启用禁大陆"; return 1; }
   fi
   if ! e=$(nft -c -f "$tmp/new.nft" 2>&1); then
-    rm -rf "$tmp"; cnb_unpkg; warn "生成的规则未通过 nft 预检（白名单 $CNB_ALLOW 里有写错的地址？），未改动："; echo "$e" | head -3; return 1
+    rm -rf "$tmp"
+    if cnb_unpkg; then warn "生成的规则未通过 nft 预检（白名单 $CNB_ALLOW 里有写错的地址？），未改动："
+    else warn "生成的规则未通过 nft 预检（白名单 $CNB_ALLOW 里有写错的地址？）；本次新装的 nftables 未能卸掉，见上方："; fi
+    echo "$e" | head -3; return 1
   fi
   # 记下原状态，任何一步失败都还原：原规则文件、原服务单元、原来是否启用
   [ -f "$CNB_NFT" ] && cp -p "$CNB_NFT" "$tmp/old.nft" && old=1
   [ -f "$CNB_UNIT" ] && cp -p "$CNB_UNIT" "$tmp/old.unit"
   local was_on=0; systemctl is-enabled -q vps-cnblock 2>/dev/null && was_on=1
+  # 规则表此刻是否在生效（nft 已可用）：决定失败时是加载回旧规则还是删表，不能拿「包是否已装」来推断
+  # 查询出错 ≠ 表不存在：查不清原状态就不动，免得失败还原时把原来在生效的规则删掉
+  local tabs; if ! tabs=$(nft list tables 2>/dev/null); then
+    rm -rf "$tmp"; cnb_unpkg || true; warn "无法查询 nftables 规则集，查不清原状态，未启用禁大陆"; return 1
+  fi
+  grep -qx 'table inet vps_cnblock' <<<"$tabs" && pre_on=1
   local undo unit_undo   # 不在赋值里写 $([ … ] && …)：条件为假时赋值返回 1，set -e 会中止脚本
   if [ -f "$tmp/old.unit" ]; then unit_undo="cp -p $BAK_ROOT/<本目录>/vps-cnblock.service $CNB_UNIT"; else unit_undo="rm -f $CNB_UNIT"; fi
   if [ $was_on = 1 ]; then unit_undo+="; systemctl daemon-reload; systemctl enable vps-cnblock"; else unit_undo+="; systemctl daemon-reload"; fi
   if [ -n "$old" ]; then
     undo="恢复到本次执行之前（上一版规则；原开机服务$([ $was_on = 1 ] && echo 已 || echo 未)启用）：
   systemctl disable vps-cnblock
-  cp -p $BAK_ROOT/<本目录>/cnblock.nft $CNB_NFT$([ -n "$nmiss" ] && echo "; nft delete table inet vps_cnblock 2>/dev/null || true" || echo " && nft -f $CNB_NFT")
+  cp -p $BAK_ROOT/<本目录>/cnblock.nft $CNB_NFT$([ $pre_on = 1 ] && echo " && nft -f $CNB_NFT" || echo "; nft delete table inet vps_cnblock 2>/dev/null || true")
   $unit_undo"
   else
     undo="本次之前没有启用禁大陆，恢复原状 = 整体撤销：
   bash vps.sh cnblock off
   （或手动：systemctl disable vps-cnblock; rm -f $CNB_UNIT $CNB_NFT; systemctl daemon-reload; nft delete table inet vps_cnblock）"
   fi
-  [ $allow_new = 0 ] || undo+="
-删掉本次新建的白名单：
-  rm -f $CNB_ALLOW$([ $dir_new = 1 ] && echo "; rmdir $CNB_DIR 2>/dev/null || true" || true)"
-  [ -z "$nmiss" ] || undo+="
+  [ $pkg_new = 0 ] || undo+="
 卸掉本次新装的 nftables（之后若装了防爆破，它也要用 nftables，就别卸）：
   apt-get remove -y nftables
 $AUTORM"
   bak_save cnblock "$undo
-白名单：编辑 $CNB_ALLOW 后重跑 bash vps.sh cnblock" "$CNB_NFT" "$CNB_UNIT" "$CNB_ALLOW" || { rm -rf "$tmp"; cnb_unpkg; return 1; }
+白名单：编辑 $CNB_ALLOW 后重跑 bash vps.sh cnblock" "$CNB_NFT" "$CNB_UNIT" "$CNB_ALLOW" || { rm -rf "$tmp"; cnb_unpkg || true; return 1; }
   local rbad=0; rwarn() { rbad=1; warn "$@"; }
   cnb_done() { if [ $rbad = 0 ]; then warn "$1，已还原原状态"; else warn "$1，还原未完成，请按上方提示处理"; fi; }
   cnb_restore() {
     rbad=0   # 还原中有任何一步失败，调用处就不能报「已还原」
     if [ -n "$old" ]; then cp -p "$tmp/old.nft" "$CNB_NFT" || rwarn "还原原规则文件失败，请检查 $CNB_NFT"; else rm -f "$CNB_NFT" || rwarn "删除 $CNB_NFT 失败"; fi
-    # 原来没装 nftables 时旧规则文件不可能在生效：只拷回文件、不加载，免得卸包后旧规则留在内核里
-    if [ -n "$old" ] && [ -z "$nmiss" ]; then nft -f "$tmp/old.nft" 2>/dev/null || rwarn "重新加载原规则失败，请检查 $CNB_NFT"
+    # 执行前规则表在生效才加载回旧规则；原来没生效（含原来没装 nftables）只拷回文件、删掉本次的表
+    if [ -n "$old" ] && [ $pre_on = 1 ]; then nft -f "$tmp/old.nft" 2>/dev/null && reload_ok=1 || rwarn "重新加载原规则失败，请检查 $CNB_NFT"
     else ! cnb_active || nft delete table inet vps_cnblock || rwarn "删除本次加载的规则失败：nft delete table inet vps_cnblock"; fi
     # 先 disable 再删/换单元文件：单元文件先删了，disable 就清不掉 sysinit.target.wants 里的自启链接
     systemctl disable -q vps-cnblock 2>/dev/null || true
@@ -940,10 +954,16 @@ $AUTORM"
     { if [ -f "$tmp/old.unit" ]; then cp -p "$tmp/old.unit" "$CNB_UNIT"; else rm -f "$CNB_UNIT"; fi; } || rwarn "还原开机服务单元失败，请检查 $CNB_UNIT"
     systemctl daemon-reload 2>/dev/null || true
     if [ $was_on = 1 ]; then systemctl enable -q vps-cnblock 2>/dev/null || rwarn "重新启用 vps-cnblock 失败"; fi
+    # 核对自启实际状态：disable 失败会被上面吞掉，残留的自启链接下次开机就会加载
+    if [ $was_on = 0 ] && { systemctl is-enabled -q vps-cnblock 2>/dev/null || [ -L /etc/systemd/system/sysinit.target.wants/vps-cnblock.service ]; }; then
+      rwarn "开机自启未能撤销：systemctl disable vps-cnblock；单元文件已删时改用 rm -f /etc/systemd/system/sysinit.target.wants/vps-cnblock.service && systemctl daemon-reload"
+    fi
     [ $dir_new = 0 ] || rmdir "$CNB_DIR" 2>/dev/null || true   # 只删本次新建、且仍为空的目录
     rm -rf "$tmp"
     # 规则表删不掉还卸 nftables，会留下在生效、却没有 nft 可查可撤的规则
-    if cnb_active; then [ -z "$nmiss" ] || rwarn "规则表仍在，保留 nftables 以便手动撤销：nft delete table inet vps_cnblock"; else cnb_unpkg; fi
+    # 表还在、却不是「原来就在且已成功加载回旧规则」：卸了 nft 就没法查/撤，保留
+    if cnb_active && ! { [ $pre_on = 1 ] && [ $reload_ok = 1 ]; }; then [ $pkg_new = 0 ] || rwarn "规则表仍在且未确认恢复为原规则，保留 nftables 以便手动处理：nft list table inet vps_cnblock"
+    elif ! cnb_unpkg; then rbad=1; fi
   }
   if ! { mkdir -p "$CNB_DIR" && install -m 644 "$tmp/new.nft" "$CNB_NFT" && nft -f "$CNB_NFT"; }; then
     cnb_restore; cnb_done "加载规则失败"; return 1
@@ -958,8 +978,13 @@ $AUTORM"
     cnb_restore; cnb_done "回读核对失败（SSH 放行规则或开机服务不对）"; return 1
   fi
   rm -rf "$tmp"
-  [ $allow_new = 0 ] || [ -e "$CNB_ALLOW" ] || printf '# 放行直连本机的大陆地址：每行一个 IP 或 CIDR（IPv4/IPv6 均可），改完重跑 bash vps.sh cnblock\n' > "$CNB_ALLOW" ||
-    warn "建白名单模板失败（不影响规则）：$CNB_ALLOW"
+  # 白名单模板：set -C 不覆盖已有文件（含运行期间别人建的）；真建了才往回滚说明里追加删除命令
+  if [ ! -e "$CNB_ALLOW" ]; then
+    if (set -C; printf '# 放行直连本机的大陆地址：每行一个 IP 或 CIDR（IPv4/IPv6 均可），改完重跑 bash vps.sh cnblock\n' > "$CNB_ALLOW") 2>/dev/null; then
+      printf '删掉本次新建的白名单：\n  rm -f %s%s\n' "$CNB_ALLOW" "$([ $dir_new = 1 ] && echo "; rmdir $CNB_DIR 2>/dev/null || true" || true)" >> "$BAK_LAST/回滚说明.txt" ||
+        warn "回滚说明未能补上删除白名单的命令：rm -f $CNB_ALLOW"
+    else warn "建白名单模板失败（不影响规则）：$CNB_ALLOW"; fi
+  fi
   log "已禁止中国大陆直连：IPv4 $n4 段 / IPv6 $n6 段；SSH 端口 $ssh 放行；服务端口 tcp:${tcp:-无} udp:${udp:-无}（重启后保持）"
   echo "  白名单 $CNB_ALLOW；更新数据重跑 bash vps.sh cnblock；撤销 bash vps.sh cnblock off"
   echo "  注意：放行的是此刻的 SSH 端口；以后改了 SSH 端口，先保持当前连接，重跑 bash vps.sh cnblock 再用新端口测试登录"
