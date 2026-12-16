@@ -10,6 +10,8 @@
 #   bash vps.sh fail2ban | clock                   # 单独装：SSH 防爆破 / 时钟同步+北京时区
 #   bash vps.sh ipv6                               # 单独禁用 IPv6（不跑更新/内核等其他项）
 #   bash vps.sh swap                               # 单独建交换区（默认按内存自动定大小，SWAP_MB=2048 bash vps.sh swap 指定）
+#   bash vps.sh cnblock [off]                      # 禁止中国大陆直连本机（SSH 端口放行；off 撤销）
+#   bash vps.sh noping [off]                       # 禁 ping（不回应 ICMP echo；off 撤销）
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "请用 root 运行"; exit 1; }
@@ -675,6 +677,210 @@ setup_swap() {
 
 do_swap() { SWAP_FAIL=0 SWAP_REPAIR=1; setup_swap; [ "$SWAP_FAIL" = 0 ] || exit 1; }
 
+# ---------- 改动前的持久备份 + 回滚说明 ----------
+# bak_save 功能名 回滚说明 文件…：把现有文件复制到 /root/vps-oneclick-bak/<时间>-<功能名>/，原来不存在的记下来，写 回滚说明.txt
+BAK_ROOT=/root/vps-oneclick-bak
+bak_save() {
+  local name=$1 note=$2 d f; shift 2
+  # mktemp 保证唯一：同一秒内连跑两次也不会覆盖前一次的备份
+  mkdir -p "$BAK_ROOT" && chmod 700 "$BAK_ROOT" && d=$(mktemp -d "$BAK_ROOT/$(date +%Y%m%d-%H%M%S)-$name-XXXX") ||
+    { echo "⚠ 建备份目录失败（$BAK_ROOT），未改动"; return 1; }
+  note=${note//"$BAK_ROOT/<本目录>"/$d}   # 说明里的占位换成实际目录，复制即可用
+  {
+    echo "vps.sh $name 执行前的备份（$(date '+%F %T')）"
+    for f; do
+      if [ -e "$f" ]; then cp -p "$f" "$d/" || { echo "⚠ 备份 $f 失败，未改动" >&2; return 1; }; echo "  已备份：$f"
+      else echo "  原来不存在：$f"; fi
+    done
+    echo; echo "$note"
+  } > "$d/回滚说明.txt" || return 1
+  BAK_LAST=$d
+}
+
+# ---------- 禁止中国大陆直连（nftables）----------
+# 数据源 APNIC 官方分配表（IPv4+IPv6）；SSH 端口永远放行（管理员多在国内），白名单里的地址放行
+# 对本机在监听的服务端口做无状态丢弃（连已建立的大陆连接一起断）；本机主动出站的回程包照常放行
+# 开机由 vps-cnblock.service 在网卡起来之前加载；不加定时刷新，要更新数据就重跑 bash vps.sh cnblock
+CNB_DIR=/etc/vps-oneclick
+CNB_NFT=$CNB_DIR/cnblock.nft
+CNB_ALLOW=$CNB_DIR/cnblock-allow.txt
+CNB_UNIT=/etc/systemd/system/vps-cnblock.service
+CNB_SRC=https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest
+# 本机对外监听的端口（$1=t 或 u），排除回环和 $2（逗号分隔的 SSH 端口）
+cnb_svc_ports() {
+  ss -Hln"$1" 2>/dev/null | awk -v ex=",$2," '{a=$4; if (a ~ /^127\./ || a ~ /^\[::1\]/ || a ~ /%lo[]:]/) next
+    p=a; sub(/.*:/,"",p); if (p ~ /^[0-9]+$/ && index(ex, "," p ",") == 0) print p}' | sort -un | paste -sd, || true
+}
+cnb_active() { nft list table inet vps_cnblock >/dev/null 2>&1; }
+cnb_unit_text() {
+  printf '%s\n' '[Unit]' 'Description=vps-oneclick: block mainland China direct inbound (nftables)' \
+    'DefaultDependencies=no' 'After=local-fs.target nftables.service' 'Before=network-pre.target shutdown.target' \
+    'Wants=network-pre.target' 'Conflicts=shutdown.target' '' '[Service]' 'Type=oneshot' 'RemainAfterExit=yes' \
+    "ExecStart=$(command -v nft) -f $CNB_NFT" '' '[Install]' 'WantedBy=sysinit.target'
+}
+setup_cnblock() {
+  local ssh pxy tmp n4 n6 tcp udp a4="" a6="" old="" e
+  if ! command -v nft >/dev/null; then
+    log "安装 nftables"
+    apt-get update && apt-get install -y nftables || { echo "⚠ 安装 nftables 失败，未启用禁大陆"; return 1; }
+  fi
+  ssh=$(sshd_ports)
+  [ -n "$ssh" ] || { echo "⚠ 识别不到 sshd 实际监听端口，为免把自己锁在外面，未启用禁大陆"; return 1; }
+  # SSH 经本机代理/容器转入时，公网入口是代理端口：它会被当成服务端口封掉 → 国内管理员连不上
+  ssh_via_local_proxy && pxy=0 || pxy=$?
+  case $pxy in
+    0) echo "⚠ 当前 SSH 经本机代理/容器转入，启用后国内可能连不上入口，未启用禁大陆"; return 1 ;;
+    2) echo "⚠ 查不清当前 SSH 是否经本机代理转入，为免锁死，未启用禁大陆"; return 1 ;;
+  esac
+  tmp=$(mktemp -d)
+  log "下载 APNIC 分配表"
+  if ! curl -fsSL --max-time 120 -o "$tmp/apnic" "$CNB_SRC"; then rm -rf "$tmp"; echo "⚠ 下载 APNIC 数据失败，未改动"; return 1; fi
+  # IPv4 给的是「起始地址+数量」，换成 a.b.c.d-e.f.g.h 区间（nft 区间集合直接认，不用 python 拆 CIDR）
+  awk -F'|' '$1=="apnic" && $2=="CN" && $3=="ipv4" {split($4,o,"."); s=((o[1]*256+o[2])*256+o[3])*256+o[4]; e=s+$5-1
+    printf "%s-%d.%d.%d.%d\n", $4, int(e/16777216), int(e/65536)%256, int(e/256)%256, e%256}' "$tmp/apnic" > "$tmp/v4"
+  awk -F'|' '$1=="apnic" && $2=="CN" && $3=="ipv6" {print $4 "/" $5}' "$tmp/apnic" > "$tmp/v6"
+  n4=$(wc -l < "$tmp/v4"); n6=$(wc -l < "$tmp/v6")
+  # 正常 CN IPv4 约 8000~9000 段、IPv6 约 3000 段；明显偏少 = 下载残缺，宁可不动
+  if [ "$n4" -lt 5000 ] || [ "$n6" -lt 1000 ]; then rm -rf "$tmp"; echo "⚠ APNIC 数据异常（IPv4 $n4 段 / IPv6 $n6 段），未改动"; return 1; fi
+  mkdir -p "$CNB_DIR"
+  [ -f "$CNB_ALLOW" ] || printf '# 放行直连本机的大陆地址：每行一个 IP 或 CIDR（IPv4/IPv6 均可），改完重跑 bash vps.sh cnblock\n' > "$CNB_ALLOW"
+  for e in $(sed 's/#.*//' "$CNB_ALLOW"); do if [[ $e == *:* ]]; then a6+="${a6:+, }$e"; else a4+="${a4:+, }$e"; fi; done
+  tcp=$(cnb_svc_ports t "$ssh"); udp=$(cnb_svc_ports u "$ssh")
+  {
+    echo "# 由 vps.sh cnblock 生成（$(date '+%F %T')）：IPv4 $n4 段 / IPv6 $n6 段；SSH 端口 $ssh 放行"
+    echo "# 改白名单编辑 $CNB_ALLOW 后重跑 bash vps.sh cnblock；撤销 bash vps.sh cnblock off"
+    echo 'table inet vps_cnblock'
+    echo 'delete table inet vps_cnblock'
+    echo 'table inet vps_cnblock {'
+    echo '  set cn4 { type ipv4_addr; flags interval; auto-merge'
+    echo "    elements = { $(paste -sd, "$tmp/v4" | sed 's/,/, /g') } }"
+    echo '  set cn6 { type ipv6_addr; flags interval; auto-merge'
+    echo "    elements = { $(paste -sd, "$tmp/v6" | sed 's/,/, /g') } }"
+    # 每条声明都以分号结尾：白名单为空时 "flags interval }" 少了分号，nft 不认
+    if [ -n "$a4" ]; then echo "  set allow4 { type ipv4_addr; flags interval; elements = { $a4 }; }"
+    else echo '  set allow4 { type ipv4_addr; flags interval; }'; fi
+    if [ -n "$a6" ]; then echo "  set allow6 { type ipv6_addr; flags interval; elements = { $a6 }; }"
+    else echo '  set allow6 { type ipv6_addr; flags interval; }'; fi
+    echo '  chain input {'
+    echo '    type filter hook input priority filter - 5; policy accept;'
+    echo '    iif "lo" accept'
+    echo "    tcp dport { $ssh } accept"   # 永远第一优先：管理通道不能被锁死
+    echo '    ip saddr @allow4 accept'
+    echo '    ip6 saddr @allow6 accept'
+    # 服务端口无状态丢弃：只列本机在监听的端口，绝不能写成「除 SSH 外全部」，否则会拦掉本机出站连接的回程包
+    [ -z "$tcp" ] || echo "    ip saddr @cn4 tcp dport { $tcp } drop"$'\n'"    ip6 saddr @cn6 tcp dport { $tcp } drop"
+    [ -z "$udp" ] || echo "    ip saddr @cn4 udp dport { $udp } drop"$'\n'"    ip6 saddr @cn6 udp dport { $udp } drop"
+    echo '    ct state established,related accept'
+    echo '    ip saddr @cn4 drop'
+    echo '    ip6 saddr @cn6 drop'
+    echo '  }'
+    echo '}'
+  } > "$tmp/new.nft"
+  if ! e=$(nft -c -f "$tmp/new.nft" 2>&1); then
+    rm -rf "$tmp"; echo "⚠ 生成的规则未通过 nft 预检（白名单 $CNB_ALLOW 里有写错的地址？），未改动："; echo "$e" | head -3; return 1
+  fi
+  # 记下原状态，任何一步失败都还原：原规则文件、原服务单元、原来是否启用
+  [ -f "$CNB_NFT" ] && cp -p "$CNB_NFT" "$tmp/old.nft" && old=1
+  [ -f "$CNB_UNIT" ] && cp -p "$CNB_UNIT" "$tmp/old.unit"
+  local was_on=0; systemctl is-enabled -q vps-cnblock 2>/dev/null && was_on=1
+  local undo unit_undo   # 不在赋值里写 $([ … ] && …)：条件为假时赋值返回 1，set -e 会中止脚本
+  if [ -f "$tmp/old.unit" ]; then unit_undo="cp -p $BAK_ROOT/<本目录>/vps-cnblock.service $CNB_UNIT"; else unit_undo="rm -f $CNB_UNIT"; fi
+  if [ $was_on = 1 ]; then unit_undo+="; systemctl daemon-reload; systemctl enable vps-cnblock"; else unit_undo+="; systemctl daemon-reload"; fi
+  if [ -n "$old" ]; then
+    undo="恢复到本次执行之前（上一版规则；原开机服务$([ $was_on = 1 ] && echo 已 || echo 未)启用）：
+  systemctl disable vps-cnblock
+  cp -p $BAK_ROOT/<本目录>/cnblock.nft $CNB_NFT && nft -f $CNB_NFT
+  $unit_undo"
+  else
+    undo="本次之前没有启用禁大陆，恢复原状 = 整体撤销：
+  bash vps.sh cnblock off
+  （或手动：systemctl disable vps-cnblock; rm -f $CNB_UNIT $CNB_NFT; systemctl daemon-reload; nft delete table inet vps_cnblock）"
+  fi
+  bak_save cnblock "$undo
+白名单：编辑 $CNB_ALLOW 后重跑 bash vps.sh cnblock" "$CNB_NFT" "$CNB_UNIT" "$CNB_ALLOW" || { rm -rf "$tmp"; return 1; }
+  cnb_restore() {
+    if [ -n "$old" ]; then cp -p "$tmp/old.nft" "$CNB_NFT" && nft -f "$CNB_NFT" 2>/dev/null || echo "⚠ 还原原规则失败，请检查 $CNB_NFT"
+    else rm -f "$CNB_NFT"; ! cnb_active || nft delete table inet vps_cnblock || echo "⚠ 删除本次加载的规则失败：nft delete table inet vps_cnblock"; fi
+    # 先 disable 再删/换单元文件：单元文件先删了，disable 就清不掉 sysinit.target.wants 里的自启链接
+    systemctl disable -q vps-cnblock 2>/dev/null || true
+    if [ -f "$tmp/old.unit" ]; then cp -p "$tmp/old.unit" "$CNB_UNIT"; else rm -f "$CNB_UNIT"; fi
+    systemctl daemon-reload 2>/dev/null || true
+    if [ $was_on = 1 ]; then systemctl enable -q vps-cnblock 2>/dev/null || true; fi
+    rm -rf "$tmp"
+  }
+  if ! { install -m 644 "$tmp/new.nft" "$CNB_NFT" && nft -f "$CNB_NFT"; }; then
+    cnb_restore; echo "⚠ 加载规则失败，已还原原状态"; return 1
+  fi
+  if ! { cnb_unit_text > "$CNB_UNIT" && systemctl daemon-reload && systemctl enable -q vps-cnblock; }; then
+    cnb_restore; echo "⚠ 写入/启用开机服务失败，已还原原状态（不能只即时生效、重启后却丢失）"; return 1
+  fi
+  # 回读核对：表在、SSH 放行规则在、开机服务已启用
+  # 先存进变量再 grep：管道里 grep -q 提前退出会让 nft 收到 SIGPIPE，pipefail 下整条判失败
+  local chain; chain=$(nft list chain inet vps_cnblock input 2>/dev/null) || chain=""
+  if ! grep -qE "tcp dport (\{ )?${ssh//,/, }( \})? accept" <<<"$chain" || ! systemctl is-enabled -q vps-cnblock; then
+    cnb_restore; echo "⚠ 回读核对失败（SSH 放行规则或开机服务不对），已还原原状态"; return 1
+  fi
+  rm -rf "$tmp"
+  log "已禁止中国大陆直连：IPv4 $n4 段 / IPv6 $n6 段；SSH 端口 $ssh 放行；服务端口 tcp:${tcp:-无} udp:${udp:-无}（重启后保持）"
+  echo "  白名单 $CNB_ALLOW；更新数据重跑 bash vps.sh cnblock；撤销 bash vps.sh cnblock off"
+  echo "  改动前备份与回滚说明：$BAK_LAST/回滚说明.txt"
+  echo "  注意：只管本机监听的服务；Docker 映射端口走转发链，不在此列"
+}
+cnblock_off() {
+  local bad=0
+  # 查不了规则集就不能把「查询失败」当成「表不存在」去报撤销成功
+  if command -v nft >/dev/null && ! nft list tables >/dev/null 2>&1; then echo "⚠ 无法查询 nftables 规则集，未撤销"; return 1; fi
+  if [ -e "$CNB_NFT" ] || [ -e "$CNB_UNIT" ]; then
+    bak_save cnblock-off "恢复撤销前的禁大陆：
+  cp -p $BAK_ROOT/<本目录>/cnblock.nft $CNB_NFT && nft -f $CNB_NFT
+  cp -p $BAK_ROOT/<本目录>/vps-cnblock.service $CNB_UNIT && systemctl daemon-reload && systemctl enable vps-cnblock
+（或直接重跑 bash vps.sh cnblock 按最新数据重新生成）" "$CNB_NFT" "$CNB_UNIT" || return 1
+    echo "  撤销前备份与恢复说明：$BAK_LAST/回滚说明.txt"
+  fi
+  if systemctl is-enabled -q vps-cnblock 2>/dev/null; then systemctl disable -q vps-cnblock || bad=1; fi
+  rm -f "$CNB_UNIT" "$CNB_NFT"; systemctl daemon-reload || bad=1
+  if cnb_active; then nft delete table inet vps_cnblock || bad=1; fi
+  if [ $bad = 0 ] && ! cnb_active && [ ! -e "$CNB_UNIT" ]; then log "已撤销禁大陆（白名单 $CNB_ALLOW 保留）"
+  else echo "⚠ 撤销未完全成功，请检查：nft list table inet vps_cnblock / $CNB_UNIT"; return 1; fi
+}
+do_cnblock() {
+  # 不能写成 setup_cnblock || exit 1：|| 左侧的函数体内 set -e 整体失效；失败时 return 1 会在这里按 set -e 退出
+  if [ "${1:-}" = off ]; then cnblock_off; return 0; fi
+  [ -z "${1:-}" ] || { echo "用法：bash vps.sh cnblock [off]"; exit 1; }
+  setup_cnblock
+}
+
+# ---------- 禁 ping（不回应 ICMP echo，ping.pe 等全球探测显示 100% 丢包）----------
+# 只影响别人 ping 本机；本机 ping 出去、TCP/UDP 服务、路径 MTU 探测都不受影响
+NOPING_CONF=/etc/sysctl.d/98-no-ping.conf
+noping_keys() {   # 本机存在的开关（内核没有 IPv6 时只有 IPv4 那项）
+  echo net.ipv4.icmp_echo_ignore_all
+  [ ! -e /proc/sys/net/ipv6/icmp/echo_ignore_all ] || echo net.ipv6.icmp.echo_ignore_all
+}
+do_noping() {
+  local k v bad=0 cur=""
+  case ${1:-} in off|"") ;; *) echo "用法：bash vps.sh noping [off]"; exit 1 ;; esac
+  for k in $(noping_keys); do cur+="sysctl -w $k=$(sysctl -n "$k" 2>/dev/null || echo 0); "; done
+  bak_save "noping${1:+-off}" "恢复到本次执行之前：
+  $([ -e "$NOPING_CONF" ] && echo "cp -p $BAK_ROOT/<本目录>/$(basename "$NOPING_CONF") $NOPING_CONF" || echo "rm -f $NOPING_CONF")
+  $cur" "$NOPING_CONF" || exit 1
+  echo "  改动前备份与回滚说明：$BAK_LAST/回滚说明.txt"
+  if [ "${1:-}" = off ]; then
+    rm -f "$NOPING_CONF"
+    for k in $(noping_keys); do sysctl -qw "$k=0" || bad=1; done
+  elif [ -z "${1:-}" ]; then
+    { echo "# vps.sh noping：不回应 ping；撤销 bash vps.sh noping off"; for k in $(noping_keys); do echo "$k = 1"; done; } > "$NOPING_CONF"
+    sysctl -q -p "$NOPING_CONF" || bad=1
+  fi
+  # 回读核对运行值
+  for k in $(noping_keys); do
+    v=$(sysctl -n "$k" 2>/dev/null) || { bad=1; continue; }
+    [ "$v" = "$([ "${1:-}" = off ] && echo 0 || echo 1)" ] || bad=1
+  done
+  [ $bad = 0 ] || { echo "⚠ 设置未完全生效，请检查：sysctl $(noping_keys | paste -sd' ')"; exit 1; }
+  if [ "${1:-}" = off ]; then log "已恢复回应 ping"; else log "已禁 ping（即时生效，重启后保持）；撤销 bash vps.sh noping off"; fi
+}
+
 # 单独禁用 IPv6：不跑 apt（无需预检），不安全时 disable_ipv6 会跳过 → 以失败退出
 do_ipv6() {
   local V6_DONE=0   # 成功标记只能由本轮 disable_ipv6 设置（不吃继承的环境变量）
@@ -815,6 +1021,8 @@ menu() {
   echo "5) 时钟同步（chrony + 北京时区）"
   echo "6) 禁用 IPv6"
   echo "7) 交换区（${SWAP_MB:-$(swap_auto_mb)}MB /swapfile）"
+  echo "8) 禁止中国大陆直连（SSH 端口放行）"
+  echo "9) 禁 ping（不回应 ICMP echo）"
   echo "0) 退出"
   local c; ask c "请选择" 2
   case $c in
@@ -826,6 +1034,8 @@ menu() {
     5) run_alone setup_clock ;;
     6) if yn "禁用 IPv6（确认本机有公网 IPv4 再选 y）" n; then do_ipv6; fi ;;
     7) do_swap ;;
+    8) if yn "禁止中国大陆直连本机（SSH 端口 $(sshd_ports) 仍放行）" n; then do_cnblock; fi ;;
+    9) if yn "禁 ping（别人 ping 本机无回应，本机服务不受影响）" n; then do_noping; fi ;;
     *) exit 0 ;;
   esac
 }
@@ -881,6 +1091,15 @@ do_check() {
       done
     else echo "交换区:   读取 /etc/fstab 失败"; bad=1; fi
   else echo "交换区:   查询失败"; bad=1; fi
+  # 禁大陆：没启用只提示；开机服务启用了表却不在、或表在却没开机服务，都算异常
+  local cu=0 ct=0; systemctl is-enabled -q vps-cnblock 2>/dev/null && cu=1; cnb_active && ct=1
+  if [ $cu$ct = 11 ]; then echo "禁大陆:   已启用，$(sed -n '1s/.*：//p' "$CNB_NFT" 2>/dev/null)"
+  elif [ $cu$ct = 00 ]; then echo "禁大陆:   未启用（需要可执行 bash vps.sh cnblock）"
+  else echo "禁大陆:   状态不一致（开机服务 $([ $cu = 1 ] && echo 已 || echo 未)启用，规则 $([ $ct = 1 ] && echo 已 || echo 未)加载），重跑 bash vps.sh cnblock"; bad=1; fi
+  # IPv4/IPv6 逐项读：全 1 已启用、全 0 未启用，其余（一开一关、读不到）算异常
+  local k pv=""; for k in $(noping_keys); do pv+=$(sysctl -n "$k" 2>/dev/null || echo "?"); done
+  case $pv in 1|11) echo "禁 ping:  已启用" ;; 0|00) echo "禁 ping:  未启用" ;;
+    *) echo "禁 ping:  状态异常（$(noping_keys | paste -sd' ') = $pv），重跑 bash vps.sh noping"; bad=1 ;; esac
   [ $bad = 0 ] || { echo "有检查项未通过"; return 1; }
 }
 
@@ -894,6 +1113,8 @@ case ${1:-} in
   clock) run_alone setup_clock ;;
   ipv6) do_ipv6 ;;
   swap) do_swap ;;
+  cnblock) do_cnblock "${2:-}" ;;
+  noping) do_noping "${2:-}" ;;
   "") menu ;;
-  *) sed -n '2,12p' "$0"; exit 1 ;;
+  *) sed -n '2,14p' "$0"; exit 1 ;;
 esac
