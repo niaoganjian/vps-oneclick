@@ -134,23 +134,19 @@ install_kernel() {
     *) pkg=linux-xanmod-lts-x64v1 ;;  # 主线不提供 v1，只能用 LTS
   esac
   log "CPU psABI = x86-64-v$lv，安装 $pkg"
-  local head
-  if dpkg-query -W -f='${Status}\n' '*xanmod*' 2>/dev/null | grep -q "install ok installed"; then
-    head="执行前已装着 XanMod（本次只是重装/更新），恢复执行前状态无需操作。
-如要彻底换回 Debian 自带内核："
-  else head="回滚（本次新装了 XanMod，换回 Debian 自带内核）："; fi
-  bak_save kernel "$head
-  1. 先确认还装着 Debian 内核：dpkg -l 'linux-image-*' | grep '^ii' | grep -v xanmod
-     （没有就先装：apt-get install -y linux-image-amd64，云内核机器用 linux-image-cloud-amd64）
-  2. 卸载 XanMod 并删掉它的软件源：
-  apt-get purge -y \$(dpkg-query -W -f='\${Package}\\n' '*xanmod*')
-  rm -f /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-archive-keyring.gpg
+  # 记下执行前已装的 XanMod 包：回滚只卸本次新增的（换分支时不误卸原有内核），源与密钥按原样恢复
+  local before; before=$(dpkg-query -W -f='${db:Status-Abbrev}${Package}\n' '*xanmod*' 2>/dev/null | sed -n 's/^ii *//p' | LC_ALL=C sort || true)
+  bak_save kernel "恢复到执行前（卸掉本次新增的 XanMod 包，软件源与密钥恢复原样）：
+  1. 执行前$([ -n "$before" ] && echo "已装 XanMod：$(echo $before)" || echo "没装 XanMod，会换回 Debian 内核，先确认还装着它：dpkg -l 'linux-image-*' | grep '^ii' | grep -v xanmod
+     （没有就先装：apt-get install -y linux-image-amd64，云内核机器用 linux-image-cloud-amd64）")
+  2. 执行：
+  apt-get purge -y \$(dpkg-query -W -f='\${db:Status-Abbrev}\${Package}\\n' '*xanmod*' | sed -n 's/^ii *//p' | LC_ALL=C sort | LC_ALL=C comm -13 $BAK_ROOT/<本目录>/xanmod-before.txt -)
+$(bak_undo /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-archive-keyring.gpg)
   apt-get update; update-grub
-  3. 立即重启，uname -r 确认不是 xanmod
-（执行前若已配好 XanMod 源/密钥但没装内核，原文件已备份在本目录，需要时 cp 回去）
-执行前运行的内核：$(uname -r)
+  3. 上一步若卸掉了正在运行的内核（执行前运行：$(uname -r)），立即重启并用 uname -r 确认
 执行前已装的内核包：$(dpkg-query -W -f='${Package} ' 'linux-image-*' 2>/dev/null || true)" \
-    /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-archive-keyring.gpg ||
+    /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-archive-keyring.gpg &&
+    { [ -z "$before" ] || printf '%s\n' "$before" > "$BAK_LAST/xanmod-before.txt"; } && touch "$BAK_LAST/xanmod-before.txt" ||
     { INIT_SKIP+=" XanMod内核"; echo "⚠ 无法备份，跳过 XanMod 内核"; return 0; }
   apt-get install -y gnupg wget ca-certificates
   install -d /etc/apt/keyrings
@@ -348,13 +344,9 @@ disable_ipv6() {
   for pf in /proc/sys/net/ipv6/conf/all/disable_ipv6 /proc/sys/net/ipv6/conf/default/disable_ipv6 /proc/sys/net/ipv6/conf/*/disable_ipv6; do
     case $pf in */conf/all/*|*/conf/default/*) [[ $v6orig == *"$pf"* ]] && continue ;; esac
     v6orig+="  echo $(cat "$pf" 2>/dev/null || echo 0) > $pf"$'\n'; done
+  # 回滚说明必须在改 sysctl 之前写好并核对：各接口原值只在内存里，生效后再写失败就找不回了
   if [ $ok = 1 ]; then
-    wrote=1
-    # 写完核对内容（磁盘满等会留下空/截断文件，而 sysctl -p 空文件也返回成功）
-    if printf '%s\n' 'net.ipv6.conf.all.disable_ipv6 = 1' 'net.ipv6.conf.default.disable_ipv6 = 1' \
-         'net.ipv6.conf.lo.disable_ipv6 = 1' > "$V6CONF" &&
-       grep -qx 'net.ipv6.conf.lo.disable_ipv6 = 1' "$V6CONF" && sysctl -q -p "$V6CONF"; then
-      V6_DONE=1
+    if ! {
       {
         echo "vps.sh ipv6 执行前的备份（$(date '+%F %T')）：文件按原完整路径存放在本目录下"
         echo; echo "恢复 IPv6："
@@ -362,7 +354,17 @@ disable_ipv6() {
         if [ $had_conf = 1 ]; then echo "  cp -a $bak$V6CONF $V6CONF"; else echo "  rm -f $V6CONF"; fi
         printf '%s' "$v6orig"
         echo "  然后重启（或 systemctl restart networking）让网卡重新拿到 IPv6 地址"
-      } > "$bak/回滚说明.txt" || true
+      } > "$bak/回滚说明.txt" && grep -q '重新拿到 IPv6' "$bak/回滚说明.txt"; }; then
+      echo "⚠ 写回滚说明失败"; ok=0
+    fi
+  fi
+  if [ $ok = 1 ]; then
+    wrote=1
+    # 写完核对内容（磁盘满等会留下空/截断文件，而 sysctl -p 空文件也返回成功）
+    if printf '%s\n' 'net.ipv6.conf.all.disable_ipv6 = 1' 'net.ipv6.conf.default.disable_ipv6 = 1' \
+         'net.ipv6.conf.lo.disable_ipv6 = 1' > "$V6CONF" &&
+       grep -qx 'net.ipv6.conf.lo.disable_ipv6 = 1' "$V6CONF" && sysctl -q -p "$V6CONF"; then
+      V6_DONE=1
       echo "  改动前备份与回滚说明：$bak/回滚说明.txt"
       return 0
     fi
@@ -631,12 +633,15 @@ setup_clock() {
 执行前没有校时服务在运行（本次按原配置启动了 timesyncd），撤销：
   systemctl disable --now systemd-timesyncd"
   elif [ $had_c = 0 ]; then
-    if systemctl is-active -q systemd-timesyncd; then undo+="
+    # timesyncd 包在就按它原来的运行/自启状态装回（装 chrony 会把它卸掉）；不在就只卸 chrony
+    if dpkg-query -W -f='${db:Status-Abbrev}' systemd-timesyncd 2>/dev/null | grep -q '^ii'; then undo+="
 本次用 chrony 替换了 systemd-timesyncd，换回去（装 timesyncd 会顺带卸掉 chrony）：
-  apt-get install -y systemd-timesyncd && systemctl enable --now systemd-timesyncd
+  apt-get install -y systemd-timesyncd
+  systemctl $(systemctl is-enabled -q systemd-timesyncd && echo enable || echo disable) systemd-timesyncd
+  systemctl $(systemctl is-active -q systemd-timesyncd && echo restart || echo stop) systemd-timesyncd
   apt-get remove -y chrony"
     else undo+="
-本次新装了 chrony（执行前没有 timesyncd 在运行），撤销：
+本次新装了 chrony（执行前没装 timesyncd），撤销：
   apt-get remove -y chrony"; fi
   else undo+="
 恢复 chrony 执行前的运行/自启状态：
