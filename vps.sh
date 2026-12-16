@@ -111,9 +111,10 @@ secure_boot_state() {
 # 判断 x86-64 psABI 等级：优先用 glibc 自己的判定（ld.so --help 列出 "x86-64-v3 (supported, searched)"，
 # 与系统运行库标准一致）；取不到时退回按 /proc/cpuinfo 标志判断（与 xanmod 官方 check_x86-64_psabi.sh 同一套）
 cpu_level() {
-  local ld=/lib64/ld-linux-x86-64.so.2 v
-  if [ -x "$ld" ] && "$ld" --help 2>/dev/null | grep -q 'x86-64-v[0-9] (supported'; then
-    for v in 4 3 2; do "$ld" --help 2>/dev/null | grep -q "x86-64-v$v (supported" && { [ $v = 4 ] && v=3; echo $v; return; }; done
+  local ld=/lib64/ld-linux-x86-64.so.2 v h=""
+  [ -x "$ld" ] && h=$("$ld" --help 2>/dev/null || true)   # 存变量再 grep，避免 pipefail 下 SIGPIPE 误判
+  if grep -q 'x86-64-v[0-9] (supported' <<<"$h"; then
+    for v in 4 3 2; do grep -q "x86-64-v$v (supported" <<<"$h" && { [ $v = 4 ] && v=3; echo $v; return; }; done
     echo 1; return
   fi
   local f; f=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
@@ -447,7 +448,7 @@ $(f2b_state_undo)" $F2B_CONF || { F2B_FAIL=1; return 0; }
   elif fail2ban-client status 2>/dev/null | grep "Jail list:" | grep -qw sshd; then
     warn "sshd 封禁仍在运行，入口仍有被整体封死的风险，请手动处理"; F2B_FAIL=1
   # 内核里不能残留 sshd 封禁集合（服务异常退出时规则可能留着，继续封整个入口）
-  elif nft list ruleset 2>/dev/null | grep -qE "addr6?-set-sshd"; then
+  elif grep -qE "addr6?-set-sshd" <<<"$(nft list ruleset 2>/dev/null || true)"; then
     warn "nftables 里仍有 sshd 封禁规则残留（f2b-table），请手动处理：nft delete table inet f2b-table"; F2B_FAIL=1
   elif [ "${F2B_FAIL:-0}" = 1 ]; then :   # 重启失败已在上面报过
   else
@@ -613,10 +614,10 @@ f2b_found() {
 
 # f2b_selftest 测试地址 集合名 端口列表：0 通过 / 1 测试地址没进集合（规则写不进去）/ 2 input 链规则没覆盖端口
 f2b_selftest() {
-  local t=$1 set=$2 ports=$3 i in=0 rules p miss=""
+  local t=$1 set=$2 ports=$3 i in=0 rules rs p miss=""
   fail2ban-client set sshd banip "$t" >/dev/null 2>&1 || true
-  # 重启后的首次封禁要现建 f2b-table（按需建表），小内存机刚跑完 apt 时可能超过 5 秒：最多等 15 秒，进了集合就停
-  for i in $(seq 15); do nft list ruleset 2>/dev/null | grep -qF "$t" && { in=1; break; }; sleep 1; done
+  # 先存变量再 grep：pipefail 下「nft | grep -q」会因 grep 提前退出、nft 收到 SIGPIPE 而整体判失败（实测约 4 成误判）
+  for i in 1 2 3 4 5; do rs=$(nft list ruleset 2>/dev/null || true); grep -qF "$t" <<<"$rs" && { in=1; break; }; sleep 1; done
   # 只认挂在 hook input 链上、引用该集合并按端口封禁的规则
   # 只认 fail2ban 自己的独立基链（table f2b-table / chain f2b-chain，hook input）：
   # 追加到站点已有 input 链末尾时，前面的 SSH 放行规则会先 accept，封禁规则根本走不到
