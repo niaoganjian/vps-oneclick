@@ -1,5 +1,9 @@
 # 更新日志
 
+## 未发布
+
+- 文档：更正 README 中「网卡配置只读」的错误说法（禁用 IPv6 会注释 ifupdown 的 inet6 段）；收窄「失败自动还原」「回滚」的适用范围
+
 ## v0.1.0（2026-12-16）
 
 首个正式版本。
@@ -14,4 +18,4 @@
 
 - 只面向国外 VPS；国内机器访问 XanMod 源和 APNIC 数据很慢
 - 不支持 OpenVZ、LXC 等容器 VPS
-- 机房丢 NTP 包时 chrony 可能同步不上，脚本会改用 timesyncd 并提示
+- 机房丢 NTP 包时新装的 chrony 可能同步不上，脚本会尝试改回 timesyncd 并提示
