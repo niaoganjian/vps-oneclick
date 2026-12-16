@@ -26,7 +26,8 @@ if [ -t 1 ]; then C_G=$'\033[32m' C_Y=$'\033[33m' C_R=$'\033[31m' C_C=$'\033[36m
 else C_G="" C_Y="" C_R="" C_C="" C_B="" C_0=""; fi
 log()  { printf '%s==> %s%s\n' "$C_G" "$*" "$C_0"; }
 warn() { printf '%s%s%s\n' "$C_Y" "⚠ $*" "$C_0"; }
-missing_pkgs() { local p; for p; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || printf ' %s' "$p"; done; }
+# 只看安装状态（db:Status-Status），不看选择状态：apt-mark hold 的已装包是 "hold ok installed"，也算已装
+missing_pkgs() { local p; for p; do [ "$(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null || true)" = installed ] || printf ' %s' "$p"; done; }
 AUTORM="卸载后留下的依赖库：apt-get autoremove（先用 apt-get -s autoremove 看清单，确认没有你要的包再执行）"
 
 # 校验要交给安装器的公钥：它会成为唯一凭据（密码登录被关），残缺就永远登不上
@@ -144,12 +145,12 @@ install_kernel() {
   log "CPU psABI = x86-64-v$lv，安装 $pkg"
   # 记下执行前已装的 XanMod 包：回滚只卸本次新增的（换分支时不误卸原有内核），源与密钥按原样恢复
   local kmiss; kmiss=$(missing_pkgs gnupg wget ca-certificates)
-  local before; before=$(dpkg-query -W -f='${db:Status-Abbrev}${Package}\n' '*xanmod*' 2>/dev/null | sed -n 's/^ii *//p' | LC_ALL=C sort || true)
+  local before; before=$(dpkg-query -W -f='${db:Status-Abbrev}${Package}\n' '*xanmod*' 2>/dev/null | sed -n 's/^[ih]i *//p' | LC_ALL=C sort || true)
   bak_save kernel "恢复到执行前（卸掉本次新增的 XanMod 包，软件源与密钥恢复原样）：
   1. 执行前$([ -n "$before" ] && echo "已装 XanMod：$(echo $before)" || echo "没装 XanMod，会换回 Debian 内核，先确认还装着它：dpkg -l 'linux-image-*' | grep '^ii' | grep -v xanmod
      （没有就先装：apt-get install -y linux-image-amd64，云内核机器用 linux-image-cloud-amd64）")
   2. 执行：
-  apt-get purge -y \$(dpkg-query -W -f='\${db:Status-Abbrev}\${Package}\\n' '*xanmod*' | sed -n 's/^ii *//p' | LC_ALL=C sort | LC_ALL=C comm -13 $BAK_ROOT/<本目录>/xanmod-before.txt -)
+  apt-get purge -y \$(dpkg-query -W -f='\${db:Status-Abbrev}\${Package}\\n' '*xanmod*' | sed -n 's/^[ih]i *//p' | LC_ALL=C sort | LC_ALL=C comm -13 $BAK_ROOT/<本目录>/xanmod-before.txt -)
 $(bak_undo /etc/apt/sources.list.d/xanmod-release.list /etc/apt/keyrings/xanmod-archive-keyring.gpg)
   apt-get update; update-grub$([ -z "$kmiss" ] || printf '\n  apt-get remove -y%s' "$kmiss")
   3. 上一步若卸掉了正在运行的内核（执行前运行：$(uname -r)），立即重启并用 uname -r 确认
@@ -489,8 +490,7 @@ setup_fail2ban() {
 $(bak_undo $F2B_CONF /etc/fail2ban/jail.d/99-vps-oneclick.conf)
 $(f2b_state_undo)"
   [ -z "$fmiss" ] || undo+="
-卸掉本次新装的软件包（remove 保留可能残留的旧配置，不用 purge）：
-  nft delete table inet f2b-table 2>/dev/null || true
+卸掉本次新装的软件包（remove 保留可能残留的旧配置，不用 purge）：$(case " $fmiss " in *" fail2ban "*) printf '\n  nft delete table inet f2b-table 2>/dev/null || true' ;; esac)
   apt-get remove -y$fmiss
 $AUTORM"
   bak_save fail2ban "$undo" $F2B_CONF /etc/fail2ban/jail.d/99-vps-oneclick.conf || { F2B_FAIL=1; return 0; }
@@ -638,7 +638,7 @@ setup_clock() {
   # timesyncd 配了自定义时间源（可能是只放行内网 NTP 的环境）：替换会丢源，保留不动
   grep -hsqE '^[[:space:]]*(NTP|FallbackNTP)[[:space:]]*=[[:space:]]*[^[:space:]]' \
       /etc/systemd/timesyncd.conf /etc/systemd/timesyncd.conf.d/*.conf && custom=1
-  dpkg-query -W -f='${Status}' chrony 2>/dev/null | grep -q "install ok installed" && had_c=1
+  [ -n "$(missing_pkgs chrony)" ] || had_c=1
   undo="恢复时区：
   timedatectl set-timezone $(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)"
   if [ $custom = 1 ]; then
@@ -647,7 +647,7 @@ setup_clock() {
   systemctl disable --now systemd-timesyncd"
   elif [ $had_c = 0 ]; then
     # timesyncd 包在就按它原来的运行/自启状态装回（装 chrony 会把它卸掉）；不在就只卸 chrony
-    if dpkg-query -W -f='${db:Status-Abbrev}' systemd-timesyncd 2>/dev/null | grep -q '^ii'; then undo+="
+    if [ -z "$(missing_pkgs systemd-timesyncd)" ]; then undo+="
 本次用 chrony 替换了 systemd-timesyncd，换回去（装 timesyncd 会顺带卸掉 chrony）：
   apt-get install -y systemd-timesyncd
   systemctl $(systemctl is-enabled -q systemd-timesyncd && echo enable || echo disable) systemd-timesyncd
@@ -674,7 +674,7 @@ setup_clock() {
   fi
   # 原来就装着 chrony（可能配了内网源）：同步慢只告警，绝不回退——装 timesyncd 会把它连配置一起卸掉
   local had_chrony=0
-  dpkg-query -W -f='${Status}' chrony 2>/dev/null | grep -q "install ok installed" && had_chrony=1
+  [ -n "$(missing_pkgs chrony)" ] || had_chrony=1
   log "安装 chrony 并设置时区 Asia/Shanghai"
   # 安装 chrony 会顺带卸掉 timesyncd：中途失败也要把校时服务恢复回来
   if ! apt-get install -y chrony; then
