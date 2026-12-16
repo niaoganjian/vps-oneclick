@@ -20,7 +20,7 @@ set -euo pipefail
 exec 9>/run/vps-oneclick.lock
 flock -n 9 || { echo "另一个 vps.sh 正在运行，请等它结束再执行（确认没有在跑：fuser -v /run/vps-oneclick.lock 查占用者）"; exit 1; }
 
-VPS_VER=0.1.2
+VPS_VER=0.1.3
 # 颜色只在终端里用：被管道/重定向到日志时不夹带控制字符
 if [ -t 1 ]; then C_G=$'\033[32m' C_Y=$'\033[33m' C_R=$'\033[31m' C_C=$'\033[36m' C_B=$'\033[1m' C_0=$'\033[0m'
 else C_G="" C_Y="" C_R="" C_C="" C_B="" C_0=""; fi
@@ -887,6 +887,16 @@ setup_cnblock() {
     echo '    ip saddr @cn4 drop'
     echo '    ip6 saddr @cn6 drop'
     echo '  }'
+    # Docker 映射端口 / DNAT 端口转发：prerouting 已改成容器（或别的主机）地址，走 forward 不走 input
+    # 只拦经过 DNAT 的（=从外面打进映射端口的）；容器出站是 SNAT，回程包不受影响。和 input 一样连已建立的一起断
+    # 优先级 filter-5 早于 Docker 自己的 forward 链；任一基链 drop 即最终结果，Docker 那边放行也没用
+    echo '  chain forward {'
+    echo '    type filter hook forward priority filter - 5; policy accept;'
+    echo '    ip saddr @allow4 accept'
+    echo '    ip6 saddr @allow6 accept'
+    echo '    ct status dnat ip saddr @cn4 drop'
+    echo '    ct status dnat ip6 saddr @cn6 drop'
+    echo '  }'
     echo '}'
   } > "$tmp/new.nft"
   # 本次新装的 nftables：失败还原时一并卸掉，否则提示「未改动 / 已还原」却留下了新装的包
@@ -973,9 +983,10 @@ $AUTORM"
   fi
   # 回读核对：表在、SSH 放行规则在、开机服务已启用
   # 先存进变量再 grep：管道里 grep -q 提前退出会让 nft 收到 SIGPIPE，pipefail 下整条判失败
-  local chain; chain=$(nft list chain inet vps_cnblock input 2>/dev/null) || chain=""
-  if ! grep -qE "tcp dport (\{ )?${ssh//,/, }( \})? accept" <<<"$chain" || ! systemctl is-enabled -q vps-cnblock; then
-    cnb_restore; cnb_done "回读核对失败（SSH 放行规则或开机服务不对）"; return 1
+  local chain fwd; chain=$(nft list chain inet vps_cnblock input 2>/dev/null) || chain=""
+  fwd=$(nft list chain inet vps_cnblock forward 2>/dev/null) || fwd=""
+  if ! grep -qE "tcp dport (\{ )?${ssh//,/, }( \})? accept" <<<"$chain" || ! grep -q 'ct status dnat' <<<"$fwd" || ! systemctl is-enabled -q vps-cnblock; then
+    cnb_restore; cnb_done "回读核对失败（SSH 放行规则、转发链规则或开机服务不对）"; return 1
   fi
   rm -rf "$tmp"
   # 白名单模板：set -C 不覆盖已有文件（含运行期间别人建的）；真建了才往回滚说明里追加删除命令
@@ -988,7 +999,7 @@ $AUTORM"
   log "已禁止中国大陆直连：IPv4 $n4 段 / IPv6 $n6 段；SSH 端口 $ssh 放行；服务端口 tcp:${tcp:-无} udp:${udp:-无}（重启后保持）"
   echo "  白名单 $CNB_ALLOW；更新数据重跑 bash vps.sh cnblock；撤销 bash vps.sh cnblock off"
   echo "  注意：放行的是此刻的 SSH 端口；以后改了 SSH 端口，先保持当前连接，重跑 bash vps.sh cnblock 再用新端口测试登录"
-  echo "  Docker 映射端口走转发链，不在拦截范围内"
+  echo "  Docker 映射端口、DNAT 端口转发同样拦截（大陆来源）；本机若是给国内用户做 DNAT 中转，不要启用"
 }
 cnblock_off() {
   local bad=0

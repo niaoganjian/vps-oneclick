@@ -51,12 +51,12 @@
 在**旧系统**上以 root 执行：
 
 ```bash
-curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.2/vps.sh
+curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.3/vps.sh
 sha256sum vps.sh       # 与 Release 页面公布的 SHA256 对照
 bash vps.sh            # 进入菜单，选 1
 ```
 
-> 上面固定的是 [v0.1.2 正式版](https://github.com/niaoganjian/vps-oneclick/releases/tag/v0.1.2)。想用最新开发版，把网址里的 `v0.1.2` 换成 `main`。
+> 上面固定的是 [v0.1.3 正式版](https://github.com/niaoganjian/vps-oneclick/releases/tag/v0.1.3)。想用最新开发版，把网址里的 `v0.1.3` 换成 `main`。
 
 也可以直接用命令行：
 
@@ -78,7 +78,7 @@ bash vps.sh reinstall --password '你的密码' --ssh-port 22
 
 ```bash
 apt-get update && apt-get install -y curl
-curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.2/vps.sh
+curl -fsSLo vps.sh https://raw.githubusercontent.com/niaoganjian/vps-oneclick/v0.1.3/vps.sh
 bash vps.sh            # 菜单选 2，逐项选择 y/n
 ```
 
@@ -150,7 +150,7 @@ bash vps.sh cnblock
 - 来自大陆的连接：本机正在监听的服务端口一律丢弃（包括已经建立的连接），其他新建连接也拒绝。本机主动访问国内网站的回程流量不受影响。
 - 白名单：在 `/etc/vps-oneclick/cnblock-allow.txt` 里每行写一个 IP 或 CIDR，然后重跑 `bash vps.sh cnblock`。
 - 开机自动加载，加载时机在网卡起来之前。数据不会自动更新，需要更新时手动重跑一次。
-- 只管本机服务。Docker 映射出来的端口走的是转发链，不在拦截范围内。
+- Docker 映射出来的端口、iptables/nftables 做的 DNAT 端口转发，同样拦截来自大陆的连接；容器自己访问国内不受影响。**本机如果是给国内用户用的 DNAT 中转机，不要启用。**
 
 ## 备份与回滚
 
